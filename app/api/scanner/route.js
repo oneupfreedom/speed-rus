@@ -1,14 +1,12 @@
-import { NextResponse } from "next/server";
+import { ethers } from "ethers";
 
+// Elysium Mainnet Configuration (Chain ID 99901)
 const RPC_URL = "https://rpc.elysium.kinetiq.xyz";
 const EXPLORER_API = "https://elysium.kinetiq.xyz/api/v2";
 const POOL_MANAGER = "0xe2e105d3f7209a9da11f83ccf3e7398a753823f1";
-const ZERO_ADDRESS = "0x0000000000000000000000000000000000000000";
+const MONTRA_LAUNCHER = "0x38d3ef3a06d18fa3286fb5deafe611be725fcd15";
 
-// keccak256("Initialize(bytes32,address,address,uint24,int24,address,uint160,int24)")
-const INITIALIZE_TOPIC0 =
-"0xdd466e674fe557bab563630069e5e4b77315a41e390273e867e7fd842cf93f61";
-
+// Official Montra Uniswap v4 Hook Contracts
 const MONTRA_HOOKS = new Set([
 "0x6b1216a40b65c83e9c9e18a562c446697b8cf8ec",
 "0x63f6a8a8d0257c0363251a50cde8a8b1046e4d19",
@@ -16,91 +14,86 @@ const MONTRA_HOOKS = new Set([
 
 const EXCLUDED_HOLDERS = new Set([
 POOL_MANAGER.toLowerCase(),
-ZERO_ADDRESS,
+"0x0000000000000000000000000000000000000000",
 "0x000000000000000000000000000000000000dead",
 ]);
 
+// Loosened Test Configuration (tighten once signals flow reliably)
 const CONFIG = {
-LOOKBACK_BLOCKS: 1500,
-MAX_CANDIDATES: 20,
-MIN_LIQUIDITY_USD: 15000,
-MIN_MCAP_USD: 35000,
-MAX_MCAP_USD: 180000,
-MIN_5M_CHANGE_PCT: 4,
-MAX_5M_SPIKE_PCT: 35,
-MIN_5M_BUYS: 10,
-MIN_BUY_SELL_RATIO: 1.35,
-MAX_TOP10_HOLDERS_PCT: 20.0,
-MAX_CREATOR_PCT: 4.0,
-MAX_DEV_BUY_HYPE: 12,
+LOOKBACK_BLOCKS: 1500, // Keep <= 2,000 for public RPC eth_getLogs limits
+BLOCK_CHUNK_SIZE: 500,
+MIN_AGE_MINUTES: 1, // Was 12
+MAX_WATCH_MINUTES: 240, // Was 75
+POLL_INTERVAL_MS: 20_000,
+
+MIN_LIQUIDITY_USD: 2500, // Was 15000
+MIN_MCAP_USD: 5000, // Was 35000
+MAX_MCAP_USD: 2_000_000, // Was 180000
+
+MIN_PULLBACK_FROM_PEAK: 0.0, // Set > 0 (e.g. 0.15) once testing completes
+MIN_BOUNCE_FROM_LOW: 0.0, // Set > 0 (e.g. 0.08) once testing completes
+MIN_5M_CHANGE_PCT: -50, // Was 4
+MAX_5M_SPIKE_PCT: 500, // Was 35
+MIN_5M_BUYS: 1, // Was 10
+MIN_BUY_SELL_RATIO: 0.5, // Was 1.35
+
+MAX_TOP10_HOLDERS_PCT: 65.0, // Was 20.0
+MAX_CREATOR_PCT: 25.0, // Was 4.0
+MAX_DEV_BUY_HYPE: 50, // Was 12
+SHOW_RAW_CANDIDATES: true, // Prints detected pools even before strict filtering
 };
 
-let rpcId = 1;
+const POOL_MANAGER_ABI = [
+"event Initialize(bytes32 indexed id, address indexed currency0, address indexed currency1, uint24 fee, int24 tickSpacing, address hooks, uint160 sqrtPriceX96, int24 tick)",
+];
 
-async function rpc(method, params = []) {
-const res = await fetch(RPC_URL, {
-method: "POST",
-headers: { "Content-Type": "application/json" },
-body: JSON.stringify({
-jsonrpc: "2.0",
-id: rpcId++,
-method,
-params,
-}),
-cache: "no-store",
-});
-if (!res.ok) throw new Error(`RPC HTTP ${res.status}`);
-const data = await res.json();
-if (data.error) throw new Error(data.error.message || "RPC error");
-return data.result;
-}
+const ERC20_ABI = [
+"function symbol() view returns (string)",
+"function totalSupply() view returns (uint256)",
+"function balanceOf(address) view returns (uint256)",
+];
 
-function topicToAddress(topicHex) {
-if (!topicHex || topicHex.length < 42) return "";
-return ("0x" + topicHex.slice(-40)).toLowerCase();
-}
+const provider = new ethers.JsonRpcProvider(RPC_URL);
+const poolManager = new ethers.Contract(POOL_MANAGER, POOL_MANAGER_ABI, provider);
 
-function decodeHooksFromData(dataHex) {
-const clean = (dataHex || "").replace(/^0x/, "");
-if (clean.length < 192) return "";
-return ("0x" + clean.slice(128, 192).slice(-40)).toLowerCase();
-}
+const candidates = new Map(); // tokenAddress -> state
+const alertedTokens = new Set();
 
-async function getSupplyAndCreatorBalance(tokenAddress, creatorAddress) {
-const supplyHex = await rpc("eth_call", [
-{ to: tokenAddress, data: "0x18160ddd" },
-"latest",
-]).catch(() => "0x0");
-
-let balanceHex = "0x0";
-if (creatorAddress) {
-const padded = creatorAddress
-.replace(/^0x/, "")
-.toLowerCase()
-.padStart(64, "0");
-balanceHex = await rpc("eth_call", [
-{ to: tokenAddress, data: `0x70a08231${padded}` },
-"latest",
-]).catch(() => "0x0");
-}
+function formatAlert(item, statusLabel = "LOOSE MATCH") {
+const dexUrl = item.pairAddress
+? `https://dexscreener.com/elysium/${item.pairAddress}`
+: `https://dexscreener.com/elysium/${item.tokenAddress}`;
 
 return {
-totalSupply: BigInt(supplyHex || "0x0"),
-creatorBal: BigInt(balanceHex || "0x0"),
+status: statusLabel,
+symbol: item.symbol || "TOKEN",
+tokenAddress: item.tokenAddress,
+pairAddress: item.pairAddress || null,
+dexUrl,
+mcap: item.mcap || 0,
+liquidityUsd: item.liqUsd || 0,
+buys5m: item.buys5m || 0,
+priceChange5m: item.priceChange5m || 0,
+creatorPct: item.creatorPct,
+top10Pct: item.top10Pct,
+detectedAt: new Date(item.launchTime).toISOString(),
 };
 }
 
 async function getTop10HoldersPct(tokenAddress, totalSupply) {
 try {
 if (totalSupply <= 0n) return null;
+const controller = new AbortController();
+const timeout = setTimeout(() => controller.abort(), 4000);
 const res = await fetch(`${EXPLORER_API}/tokens/${tokenAddress}/holders`, {
-cache: "no-store",
+signal: controller.signal,
 });
-if (!res.ok) return null;
+clearTimeout(timeout);
 
+if (!res.ok) return null;
 const data = await res.json();
-const items = Array.isArray(data?.items) ? data.items : [];
-if (items.length === 0) return null;
+const items = data?.items || [];
+if (!items.length) return null;
 
 let top10Sum = 0n;
 let counted = 0;
@@ -108,7 +101,6 @@ let counted = 0;
 for (const holder of items) {
 const addr = holder?.address?.hash?.toLowerCase();
 if (!addr || EXCLUDED_HOLDERS.has(addr)) continue;
-
 top10Sum += BigInt(holder.value || "0");
 counted++;
 if (counted >= 10) break;
@@ -120,124 +112,219 @@ return null;
 }
 }
 
-async function checkLaunch(launch) {
+async function fetchRecentInitializeLogs(fromBlock, toBlock) {
+const logs = [];
+for (let start = fromBlock; start <= toBlock; start += CONFIG.BLOCK_CHUNK_SIZE) {
+const end = Math.min(start + CONFIG.BLOCK_CHUNK_SIZE - 1, toBlock);
 try {
-const dexRes = await fetch(
-`https://api.dexscreener.com/latest/dex/tokens/${launch.tokenAddress}`,
-{ cache: "no-store" }
+const chunk = await poolManager.queryFilter("Initialize", start, end);
+logs.push(...chunk);
+} catch (err) {
+console.warn(`Log chunk ${start}-${end} failed:`, err?.shortMessage || err?.message || err);
+}
+}
+return logs;
+}
+
+export async function runScanCycle({ includeDebug = false } = {}) {
+const latestBlock = await provider.getBlockNumber();
+const fromBlock = Math.max(0, latestBlock - CONFIG.LOOKBACK_BLOCKS);
+const events = await fetchRecentInitializeLogs(fromBlock, latestBlock);
+
+for (const ev of events) {
+const hooksAddr = (ev.args?.hooks || "").toLowerCase();
+const currency0 = ev.args?.currency0;
+const currency1 = ev.args?.currency1;
+if (!currency0 || !currency1) continue;
+
+const tokenAddress = (
+currency0 === ethers.ZeroAddress ? currency1 : currency0
+).toLowerCase();
+
+if (candidates.has(tokenAddress)) continue;
+
+let creatorAddress = ethers.ZeroAddress;
+let devBuyHype = 0;
+let isMontraLauncherTx = false;
+let launchTime = Date.now();
+
+try {
+const [tx, block] = await Promise.all([
+ev.getTransaction().catch(() => null),
+ev.getBlock().catch(() => null),
+]);
+if (tx) {
+creatorAddress = (tx.from || ethers.ZeroAddress).toLowerCase();
+devBuyHype = Number(ethers.formatEther(tx.value || 0n));
+isMontraLauncherTx = (tx.to || "").toLowerCase() === MONTRA_LAUNCHER;
+}
+if (block?.timestamp) {
+launchTime = Number(block.timestamp) * 1000;
+}
+} catch {
+// Keep defaults if tx/block metadata lookup is rate-limited
+}
+
+if (!MONTRA_HOOKS.has(hooksAddr) && !isMontraLauncherTx) continue;
+
+let symbol = "TOKEN";
+try {
+const erc20 = new ethers.Contract(tokenAddress, ERC20_ABI, provider);
+symbol = (await erc20.symbol()) || "TOKEN";
+} catch {
+// Fallback symbol until DexScreener responds
+}
+
+candidates.set(tokenAddress, {
+tokenAddress,
+symbol,
+creatorAddress,
+devBuyHype,
+launchTime,
+peakMcap: 0,
+troughAfterPeak: Infinity,
+pairAddress: null,
+liqUsd: 0,
+mcap: 0,
+buys5m: 0,
+priceChange5m: 0,
+creatorPct: null,
+top10Pct: null,
+});
+}
+
+const matches = [];
+const rawList = [];
+
+for (const [tokenAddress, state] of candidates.entries()) {
+const ageMinutes = (Date.now() - state.launchTime) / 60_000;
+if (ageMinutes > CONFIG.MAX_WATCH_MINUTES) continue;
+
+try {
+const res = await fetch(
+`https://api.dexscreener.com/latest/dex/tokens/${tokenAddress}`
 );
-if (!dexRes.ok) return null;
+if (res.ok) {
+const data = await res.json();
+const pair = data?.pairs?.find((p) => p.chainId === "elysium");
 
-const dexData = await dexRes.json();
-const pairs = Array.isArray(dexData?.pairs) ? dexData.pairs : [];
-const pair = pairs.find((p) => p.chainId === "elysium");
-if (!pair || !pair.pairAddress) return null;
+if (pair) {
+state.pairAddress = pair.pairAddress;
+state.symbol = pair.baseToken?.symbol || state.symbol;
+state.liqUsd = Number(pair.liquidity?.usd || 0);
+state.mcap = Number(pair.marketCap || pair.fdv || 0);
+state.buys5m = Number(pair.txns?.m5?.buys || 0);
+const sells5m = Number(pair.txns?.m5?.sells || 1);
+state.ratio = state.buys5m / Math.max(sells5m, 1);
+state.priceChange5m = Number(pair.priceChange?.m5 || 0);
 
-const liqUsd = Number(pair.liquidity?.usd || 0);
-const mcap = Number(pair.marketCap || pair.fdv || 0);
-const buys5m = Number(pair.txns?.m5?.buys || 0);
-const sells5m = Number(pair.txns?.m5?.sells || 0);
-const ratio = buys5m / Math.max(sells5m, 1);
-const priceChange5m = Number(pair.priceChange?.m5 || 0);
+if (state.mcap > 0) {
+if (state.mcap > state.peakMcap) {
+state.peakMcap = state.mcap;
+state.troughAfterPeak = state.mcap;
+} else if (state.mcap < state.troughAfterPeak) {
+state.troughAfterPeak = state.mcap;
+}
+}
+}
+}
+} catch {
+// Keep last known metrics if DexScreener transiently fails
+}
 
-const healthySize =
-liqUsd >= CONFIG.MIN_LIQUIDITY_USD &&
-mcap >= CONFIG.MIN_MCAP_USD &&
-mcap <= CONFIG.MAX_MCAP_USD;
-
-const goodFlow =
-priceChange5m >= CONFIG.MIN_5M_CHANGE_PCT &&
-priceChange5m <= CONFIG.MAX_5M_SPIKE_PCT &&
-buys5m >= CONFIG.MIN_5M_BUYS &&
-ratio >= CONFIG.MIN_BUY_SELL_RATIO;
-
-if (!healthySize || !goodFlow) return null;
-
-const tx = await rpc("eth_getTransactionByHash", [launch.txHash]).catch(
-() => null
-);
-const creatorAddress = tx?.from ? tx.from.toLowerCase() : "";
-const devBuyHype = Number(BigInt(tx?.value || "0x0")) / 1e18;
-
-const { totalSupply, creatorBal } = await getSupplyAndCreatorBalance(
-launch.tokenAddress,
-creatorAddress
-);
-
-const creatorPct =
-totalSupply > 0n
-? Number((creatorBal * 10000n) / totalSupply) / 100
+const pullbackPct =
+state.peakMcap > 0
+? (state.peakMcap - state.troughAfterPeak) / state.peakMcap
+: 0;
+const bounceFromLowPct =
+state.troughAfterPeak > 0 && Number.isFinite(state.troughAfterPeak)
+? (state.mcap - state.troughAfterPeak) / state.troughAfterPeak
 : 0;
 
-const top10Pct = await getTop10HoldersPct(launch.tokenAddress, totalSupply);
+const validChartShape =
+ageMinutes >= CONFIG.MIN_AGE_MINUTES &&
+pullbackPct >= CONFIG.MIN_PULLBACK_FROM_PEAK &&
+bounceFromLowPct >= CONFIG.MIN_BOUNCE_FROM_LOW &&
+state.priceChange5m >= CONFIG.MIN_5M_CHANGE_PCT &&
+state.priceChange5m <= CONFIG.MAX_5M_SPIKE_PCT;
 
-const safeCreator =
-creatorPct <= CONFIG.MAX_CREATOR_PCT &&
-devBuyHype <= CONFIG.MAX_DEV_BUY_HYPE;
-const safeHolders =
-top10Pct !== null && top10Pct < CONFIG.MAX_TOP10_HOLDERS_PCT;
+const healthySize =
+state.liqUsd >= CONFIG.MIN_LIQUIDITY_USD &&
+state.mcap >= CONFIG.MIN_MCAP_USD &&
+state.mcap <= CONFIG.MAX_MCAP_USD;
 
-if (!safeCreator || !safeHolders) return null;
+const goodFlow =
+state.buys5m >= CONFIG.MIN_5M_BUYS &&
+(state.ratio ?? 1) >= CONFIG.MIN_BUY_SELL_RATIO;
 
-return {
-symbol: pair.baseToken?.symbol || "TOKEN",
-ca: launch.tokenAddress,
-dexUrl: `https://dexscreener.com/elysium/${pair.pairAddress}`,
-};
-} catch {
-return null;
+if (CONFIG.SHOW_RAW_CANDIDATES) {
+rawList.push(formatAlert(state, "RAW DETECTED"));
 }
-}
 
-export async function GET() {
+if (validChartShape && healthySize && goodFlow) {
+if (state.top10Pct === null) {
 try {
-const latestHex = await rpc("eth_blockNumber");
-const latestBlock = parseInt(latestHex, 16);
-const fromBlock = Math.max(0, latestBlock - CONFIG.LOOKBACK_BLOCKS);
-
-const logs = await rpc("eth_getLogs", [
-{
-address: POOL_MANAGER,
-topics: [INITIALIZE_TOPIC0],
-fromBlock: "0x" + fromBlock.toString(16),
-toBlock: "0x" + latestBlock.toString(16),
-},
+const token = new ethers.Contract(tokenAddress, ERC20_ABI, provider);
+const [totalSupply, creatorBal] = await Promise.all([
+token.totalSupply().catch(() => 0n),
+state.creatorAddress && state.creatorAddress !== ethers.ZeroAddress
+? token.balanceOf(state.creatorAddress).catch(() => 0n)
+: Promise.resolve(0n),
 ]);
 
-const uniqueByToken = new Map();
-for (const log of Array.isArray(logs) ? logs : []) {
-const hooks = decodeHooksFromData(log.data);
-if (!MONTRA_HOOKS.has(hooks)) continue;
-
-const currency0 = topicToAddress(log.topics?.[1]);
-const currency1 = topicToAddress(log.topics?.[2]);
-const tokenAddress =
-currency0 === ZERO_ADDRESS ? currency1 : currency0;
-
-if (!tokenAddress || tokenAddress === ZERO_ADDRESS) continue;
-
-uniqueByToken.set(tokenAddress, {
-tokenAddress,
-txHash: log.transactionHash,
-});
+state.creatorPct =
+totalSupply > 0n
+? Number((creatorBal * 10000n) / totalSupply) / 100
+: null;
+state.top10Pct = await getTop10HoldersPct(tokenAddress, totalSupply);
+} catch {
+// Leave as null if RPC/explorer times out
+}
 }
 
-const candidates = Array.from(uniqueByToken.values()).slice(
--CONFIG.MAX_CANDIDATES
-);
+const safeCreator =
+state.creatorPct === null || state.creatorPct <= CONFIG.MAX_CREATOR_PCT;
+const safeDevBuy = state.devBuyHype <= CONFIG.MAX_DEV_BUY_HYPE;
+const safeHolders =
+state.top10Pct === null || state.top10Pct < CONFIG.MAX_TOP10_HOLDERS_PCT;
 
-const results = await Promise.all(
-candidates.map((launch) => checkLaunch(launch))
-);
-
-return NextResponse.json({
-chainId: 99901,
-signals: results.filter(Boolean),
-});
-} catch (error) {
-return NextResponse.json(
-{ error: error?.message || "Scanner error" },
-{ status: 500 }
-);
+if (safeCreator && safeDevBuy && safeHolders) {
+alertedTokens.add(tokenAddress);
+matches.push(formatAlert(state, "LOOSE MATCH"));
 }
+}
+}
+
+return {
+ok: true,
+latestBlock,
+fromBlock,
+eventsFound: events.length,
+trackedCount: candidates.size,
+matches,
+...(includeDebug ? { rawCandidates: rawList } : {}),
+};
+}
+
+// Allow running directly from terminal (`node scanner.mjs`)
+const isDirectRun =
+process.argv[1] &&
+import.meta.url.endsWith(process.argv[1].replace(/\\/g, "/"));
+
+if (isDirectRun) {
+const loop = async () => {
+try {
+const result = await runScanCycle({ includeDebug: true });
+console.log(
+`[Block ${result.fromBlock}->${result.latestBlock}] Events: ${result.eventsFound} | Tracked: ${result.trackedCount} | Matches: ${result.matches.length}`
+);
+for (const m of result.matches.length ? result.matches : result.rawCandidates.slice(0, 5)) {
+console.log(` • [${m.status}] ${m.symbol} | CA: ${m.tokenAddress} | MCap: $${Math.round(m.mcap)} | Liq: $${Math.round(m.liquidityUsd)}`);
+}
+} catch (err) {
+console.error("Scan error:", err?.message || err);
+}
+setTimeout(loop, CONFIG.POLL_INTERVAL_MS);
+};
+loop();
 }
