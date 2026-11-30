@@ -1,3 +1,4 @@
+
 import { NextResponse } from "next/server";
 
 export const dynamic = "force-dynamic";
@@ -25,17 +26,17 @@ ZERO_ADDRESS,
 "0x000000000000000000000000000000000000dead",
 ]);
 
-// Tuned for ~1 to 3 sniper-shaken, spring-loaded Montra picks per day
+// Tuned for ~1 to 3 sniper-shaken, spring-loaded Montra picks per day with 5x-10x room
 const CONFIG = {
 LOOKBACK_BLOCKS: 3500,
 BLOCK_CHUNK_SIZE: 700,
-MIN_AGE_BLOCKS: 25, // Gives initial snipers time to flush before entry
+MIN_AGE_BLOCKS: 25,
 MIN_LIQUIDITY_USD: 4500,
 MIN_MCAP_USD: 7500,
-MAX_MCAP_USD: 110_000, // Early micro-cap zone with 5x-10x headroom
+MAX_MCAP_USD: 120_000,
 MIN_5M_BUYS: 10,
 MIN_5M_CHANGE_PCT: 8,
-MAX_5M_SPIKE_PCT: 180, // Avoids buying right at an extreme vertical blow-off top
+MAX_5M_SPIKE_PCT: 180,
 MIN_BUY_SELL_RATIO: 1.35,
 MAX_TOP10_HOLDERS_PCT: 45.0,
 MAX_DEV_BUY_HYPE: 15,
@@ -284,14 +285,9 @@ const ratio = toNum(item.buySellRatio, buys5m / sells5m);
 const chg5m = toNum(item.priceChange5m, 0);
 const ageBlocks = toNum(item.ageBlocks, 0);
 
-// Sweet-spot rebound: positive coil (+8% to +75%) gets full coil bonus
 const coilBonus =
 chg5m >= 8 && chg5m <= 75 ? 25 : chg5m > 75 && chg5m <= 180 ? 12 : 0;
-
-// Reward shakeout maturity (enough blocks passed for early snipers to clear)
 const shakeoutBonus = Math.min(20, ageBlocks / 5);
-
-// Reward lower micro-cap and stronger liquidity-to-mcap cushion
 const upsideBonus = Math.min(25, 160_000 / mcap);
 const liqCushion = Math.min(20, (liq / mcap) * 30);
 
@@ -484,7 +480,6 @@ kept: true,
 if (freshMatches.length >= CONFIG.TARGET_DAILY_PICKS) break;
 }
 
-// Fail-safe fallback if strict spring coil has 0 hits in current window
 if (freshMatches.length === 0) {
 const springFallback = candidates
 .filter(
