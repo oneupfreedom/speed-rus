@@ -1,345 +1,129 @@
+import { NextResponse } from "next/server";
 
-"use client";
+export const dynamic = "force-dynamic";
 
-import { useEffect, useState } from "react";
+// Elysium Mainnet Configuration (Chain ID 99901)
+const RPC_URL = "https://rpc.elysium.kinetiq.xyz";
+const EXPLORER_API = "https://elysium.kinetiq.xyz/api/v2";
+const POOL_MANAGER = "0xe2e105d3f7209a9da11f83ccf3e7398a753823f1";
+const MONTRA_LAUNCHER = "0x38d3ef3a06d18fa3286fb5deafe611be725fcd15";
 
-export default function HomePage() {
-const [coins, setCoins] = useState([]);
-const [latestPicks, setLatestPicks] = useState([]);
-const [status, setStatus] = useState("Loading Elysium Montra Scanner...");
-const [loading, setLoading] = useState(true);
-const [copiedAddr, setCopiedAddr] = useState("");
+// keccak256("Initialize(bytes32,address,address,uint24,int24,address,uint160,int24)")
+const INITIALIZE_TOPIC =
+"0xdd466e674ea557f56295e2d0218a125ea4b4f0f6f3307b95f85e6110838d6438";
 
-async function runScan() {
-setLoading(true);
-setStatus(
-"Scanning Elysium Montra launches for shaken, spring-loaded setups..."
-);
-try {
-const res = await fetch("/api/scanner/", { cache: "no-store" });
-const data = await res.json();
-if (!data?.ok) {
-setStatus(data?.error || "Scanner returned an error.");
-return;
-}
-setCoins(Array.isArray(data.matches) ? data.matches : []);
-setLatestPicks(
-Array.isArray(data.latestScanMatches) ? data.latestScanMatches : []
-);
-const note =
-data.warning || data.error ? ` (${data.warning || data.error})` : "";
-setStatus(
-`Scan complete — ${data.newMatchesCount ?? 0} fresh pick(s), ${
-data.keptCount ?? (data.matches || []).length
-} kept in list${note}`
-);
-} catch {
-setStatus("Could not reach /api/scanner/.");
-} finally {
-setLoading(false);
-}
-}
+const MONTRA_HOOKS = new Set([
+"0x6b1216a40b65c83e9c9e18a562c446697b8cf8ec",
+"0x63f6a8a8d0257c0363251a50cde8a8b1046e4d19",
+]);
 
-async function handleEraseOne(tokenAddress) {
-setStatus("Erasing coin...");
-try {
-const res = await fetch(
-`/api/scanner/?address=${encodeURIComponent(tokenAddress)}`,
-{ method: "DELETE", cache: "no-store" }
-);
-const data = await res.json();
-if (data?.ok) {
-setCoins(Array.isArray(data.matches) ? data.matches : []);
-setStatus(`Coin erased. ${data.keptCount} kept in list.`);
-}
-} catch {
-setStatus("Failed to erase coin.");
-}
+const ZERO_ADDRESS = "0x0000000000000000000000000000000000000000";
+
+const EXCLUDED_HOLDERS = new Set([
+POOL_MANAGER.toLowerCase(),
+ZERO_ADDRESS,
+"0x000000000000000000000000000000000000dead",
+]);
+
+// Fast, bounded configuration for serverless execution + 1-3 daily spring-loaded picks
+const CONFIG = {
+LOOKBACK_BLOCKS: 1500,
+BLOCK_CHUNK_SIZE: 500,
+MIN_AGE_BLOCKS: 25,
+MIN_LIQUIDITY_USD: 4500,
+MIN_MCAP_USD: 7500,
+MAX_MCAP_USD: 110_000,
+MIN_5M_BUYS: 10,
+MIN_5M_CHANGE_PCT: 8,
+MAX_5M_SPIKE_PCT: 180,
+MIN_BUY_SELL_RATIO: 1.35,
+MAX_TOP10_HOLDERS_PCT: 45.0,
+MAX_DEV_BUY_HYPE: 15,
+TARGET_DAILY_PICKS: 3,
+MAX_KEPT_COINS: 250,
+MAX_TX_LOOKUPS_PER_SCAN: 15,
+MAX_DEX_LOOKUPS_PER_SCAN: 20,
+MAX_KEPT_REFRESH_PER_SCAN: 8,
+};
+
+const STORAGE_KEY = "elysium_montra_kept_coins_v1";
+const memoryStore = new Map();
+
+function toNum(val, fallback = 0) {
+const n = Number(val);
+return Number.isFinite(n) ? n : fallback;
 }
 
-async function handleEraseOlderThan(days) {
-setStatus(`Erasing coins ${days}+ days old...`);
-try {
-const res = await fetch(`/api/scanner/?olderThanDays=${days}`, {
-method: "DELETE",
-cache: "no-store",
+function enrichWithAge(coins) {
+const now = Date.now();
+return coins.map((c) => {
+const foundMs = c.foundAt ? new Date(c.foundAt).getTime() : now;
+const safeFound = Number.isNaN(foundMs) ? now : foundMs;
+const ageMs = Math.max(0, now - safeFound);
+const ageHours = Number((ageMs / (1000 * 60 * 60)).toFixed(1));
+const ageDays = Number((ageMs / (1000 * 60 * 60 * 24)).toFixed(2));
+return { ...c, ageHours, ageDays };
 });
-const data = await res.json();
-if (data?.ok) {
-setCoins(Array.isArray(data.matches) ? data.matches : []);
-setStatus(
-`Erased ${data.removedCount} coin(s). ${data.keptCount} kept in list.`
-);
-}
-} catch {
-setStatus("Failed to erase old coins.");
-}
 }
 
-async function copyAddress(addr) {
+async function fetchWithTimeout(url, options = {}, timeoutMs = 3500) {
+const controller = new AbortController();
+const timer = setTimeout(() => controller.abort(), timeoutMs);
 try {
-await navigator.clipboard.writeText(addr);
-setCopiedAddr(addr);
-setTimeout(() => setCopiedAddr(""), 1500);
-} catch {
-// Ignore clipboard permission errors
+return await fetch(url, {
+...options,
+cache: "no-store",
+signal: controller.signal,
+});
+} finally {
+clearTimeout(timer);
 }
 }
 
-useEffect(() => {
-runScan();
-}, []);
+async function loadKeptCoins() {
+const kvUrl =
+process.env.KV_REST_API_URL || process.env.UPSTASH_REDIS_REST_URL;
+const kvToken =
+process.env.KV_REST_API_TOKEN || process.env.UPSTASH_REDIS_REST_TOKEN;
 
-return (
-<main
-style={{
-minHeight: "100vh",
-background: "#0b192c",
-color: "#f4f7fb",
-fontFamily: "system-ui, -apple-system, sans-serif",
-padding: 16,
-}}
->
-<div style={{ maxWidth: 680, margin: "0 auto" }}>
-<div
-style={{
-background: "#13294b",
-border: "1px solid #294c7d",
-borderRadius: 12,
-padding: 14,
-marginBottom: 14,
-display: "flex",
-justifyContent: "space-between",
-alignItems: "center",
-}}
->
-<strong>Elysium Montra Scanner</strong>
-<span style={{ fontSize: 13, color: "#9ec5ff" }}>
-Kept: {coins.length}
-</span>
-</div>
-
-<p style={{ fontSize: 13, color: "#cfe0f5", marginBottom: 12 }}>
-{status}
-</p>
-
-<div
-style={{
-display: "flex",
-flexWrap: "wrap",
-gap: 8,
-marginBottom: 18,
-}}
->
-<button
-onClick={runScan}
-disabled={loading}
-style={{
-background: "#2563eb",
-color: "#fff",
-border: "none",
-borderRadius: 8,
-padding: "9px 14px",
-fontWeight: 600,
-cursor: "pointer",
-}}
->
-{loading ? "Scanning..." : "Scan Now"}
-</button>
-
-<button
-onClick={() => handleEraseOlderThan(2)}
-disabled={loading}
-style={{
-background: "#1e3a5f",
-color: "#f4f7fb",
-border: "1px solid #3b6998",
-borderRadius: 8,
-padding: "9px 12px",
-cursor: "pointer",
-}}
->
-Erase 2d+ Old
-</button>
-
-<button
-onClick={() => handleEraseOlderThan(3)}
-disabled={loading}
-style={{
-background: "#1e3a5f",
-color: "#f4f7fb",
-border: "1px solid #3b6998",
-borderRadius: 8,
-padding: "9px 12px",
-cursor: "pointer",
-}}
->
-Erase 3d+ Old
-</button>
-</div>
-
-{latestPicks.length > 0 && (
-<div style={{ marginBottom: 18 }}>
-<h2 style={{ fontSize: 15, marginBottom: 8, color: "#93c5fd" }}>
-Latest Spring-Loaded Picks ({latestPicks.length})
-</h2>
-<div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
-{latestPicks.map((p) => (
-<span
-key={`pick-${p.tokenAddress}`}
-style={{
-background: "#17325a",
-border: "1px solid #335c94",
-borderRadius: 8,
-padding: "6px 10px",
-fontSize: 12,
-}}
->
-{p.symbol} — {p.setupSignal || "Spring Loaded"} ($
-{Number(p.mcap || 0).toLocaleString()} | {p.buys5m ?? 0} buys)
-</span>
-))}
-</div>
-</div>
-)}
-
-<h2 style={{ fontSize: 16, marginBottom: 10 }}>
-Saved Watchlist (Review & Erase)
-</h2>
-
-{coins.length === 0 ? (
-<div
-style={{
-background: "#13294b",
-border: "1px solid #294c7d",
-borderRadius: 12,
-padding: 16,
-fontSize: 14,
-color: "#dbeafe",
-}}
->
-{loading
-? "Filtering Montra launches in the background..."
-: "No saved coins right now. Tap Scan Now to check latest Montra launches."}
-</div>
-) : (
-<div style={{ display: "grid", gap: 10 }}>
-{coins.map((c) => (
-<div
-key={c.tokenAddress}
-style={{
-background: "#13294b",
-border: "1px solid #294c7d",
-borderRadius: 12,
-padding: 14,
-display: "flex",
-justifyContent: "space-between",
-alignItems: "flex-start",
-gap: 12,
-}}
->
-<div style={{ fontSize: 13, lineHeight: 1.45 }}>
-<div style={{ fontSize: 15, fontWeight: 700 }}>
-{c.symbol}{" "}
-<span
-style={{
-fontSize: 12,
-fontWeight: 500,
-color: "#7dd3fc",
-}}
->
-[{c.setupSignal || "Kept"}]
-</span>{" "}
-<span
-style={{
-fontSize: 12,
-fontWeight: 400,
-color: "#93c5fd",
-}}
->
-— {c.ageDays ?? 0}d old ({c.ageHours ?? 0}h)
-</span>
-</div>
-
-<div style={{ color: "#dbeafe", marginTop: 2 }}>
-MCap: ${Number(c.mcap || 0).toLocaleString()} | Liq: $
-{Number(c.liquidityUsd || 0).toLocaleString()} | 5m Buys:{" "}
-{c.buys5m ?? 0} | Ratio: {c.buySellRatio ?? "-"}x | 5m:{" "}
-{c.priceChange5m ?? 0}%
-</div>
-
-<div
-style={{
-fontSize: 12,
-color: "#bfdbfe",
-wordBreak: "break-all",
-marginTop: 6,
-}}
->
-CA: {c.tokenAddress}
-</div>
-
-<div
-style={{
-display: "flex",
-gap: 12,
-marginTop: 8,
-fontSize: 13,
-}}
->
-<button
-onClick={() => copyAddress(c.tokenAddress)}
-style={{
-background: "#1d4ed8",
-color: "#fff",
-border: "none",
-borderRadius: 6,
-padding: "5px 10px",
-fontSize: 12,
-cursor: "pointer",
-}}
->
-{copiedAddr === c.tokenAddress ? "Copied!" : "Copy CA"}
-</button>
-
-{c.dexUrl && (
-<a
-href={c.dexUrl}
-target="_blank"
-rel="noreferrer"
-style={{
-color: "#7dd3fc",
-alignSelf: "center",
-textDecoration: "underline",
-}}
->
-DexScreener
-</a>
-)}
-</div>
-</div>
-
-<button
-onClick={() => handleEraseOne(c.tokenAddress)}
-style={{
-background: "#7f1d1d",
-color: "#fecaca",
-border: "1px solid #dc2626",
-borderRadius: 8,
-padding: "8px 12px",
-fontSize: 12,
-fontWeight: 600,
-cursor: "pointer",
-flexShrink: 0,
-}}
->
-Erase
-</button>
-</div>
-))}
-</div>
-)}
-</div>
-</main>
+if (kvUrl && kvToken) {
+try {
+const res = await fetchWithTimeout(
+`${kvUrl}/get/${encodeURIComponent(STORAGE_KEY)}`,
+{ headers: { Authorization: `Bearer ${kvToken}` } },
+2500
 );
+if (res.ok) {
+const data = await res.json();
+if (typeof data?.result === "string") {
+const parsed = JSON.parse(data.result);
+return Array.isArray(parsed) ? parsed : [];
 }
+if (Array.isArray(data?.result)) {
+return data.result;
+}
+}
+} catch {
+// Fail-safe: fall back to memory store
+}
+}
+
+return memoryStore.get(STORAGE_KEY) || [];
+}
+
+async function saveKeptCoins(coins) {
+const trimmed = Array.isArray(coins)
+? coins.slice(0, CONFIG.MAX_KEPT_COINS)
+: [];
+memoryStore.set(STORAGE_KEY, trimmed);
+
+const kvUrl =
+process.env.KV_REST_API_URL || process.env.UPSTASH_REDIS_REST_URL;
+const kvToken =
+process.env.KV_REST_API_TOKEN || process.env.UPSTASH_REDIS_REST_TOKEN;
+
+if (kvUrl && kvToken) {
+try {
+await fetchWithTimeout(
+`${kvUrl}/set/${encodeURIComponent(STORAGE_KEY)}`,
+{
