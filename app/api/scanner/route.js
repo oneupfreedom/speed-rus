@@ -32,7 +32,7 @@ LOOKBACK_BLOCKS: 3000,
 BLOCK_CHUNK_SIZE: 750,
 MIN_LIQUIDITY_USD: 4500,
 MIN_MCAP_USD: 7500,
-MAX_MCAP_USD: 120_000, // Keeps focus on early micro-caps rather than late runners
+MAX_MCAP_USD: 120_000,
 MIN_5M_BUYS: 12,
 MIN_5M_CHANGE_PCT: 12,
 MIN_BUY_SELL_RATIO: 1.25,
@@ -242,7 +242,6 @@ return null;
 }
 }
 
-// Ranks early micro-cap coins with strong buy flow, healthy liquidity, and room to run
 function upsideScore(item) {
 const mcapFactor =
 item.mcap > 0 ? Math.min(25, 180_000 / Math.max(item.mcap, 7500)) : 0;
@@ -336,7 +335,7 @@ if (!pair) continue;
 const symbol = pair.baseToken?.symbol || "TOKEN";
 const pairAddress = pair.pairAddress || null;
 const liqUsd = Number(pair.liquidity?.usd || 0);
-const mcap = Number(pair.marketCap || pair.fdv || 0);
+const mcap = Number((pair.marketCap || pair.fdv) ?? 0);
 const buys5m = Number(pair.txns?.m5?.buys || 0);
 const sells5m = Number(pair.txns?.m5?.sells || 1);
 const buySellRatio = buys5m / Math.max(sells5m, 1);
@@ -438,10 +437,16 @@ pairAddress,
 dexUrl: pairAddress
 ? `https://dexscreener.com/elysium/${pairAddress}`
 : existing.dexUrl,
-mcap: Number(pair.marketCap || pair.fdv ?? existing.mcap ?? 0),
-liquidityUsd: Number(pair.liquidity?.usd ?? existing.liquidityUsd ?? 0),
-buys5m: Number(pair.txns?.m5?.buys ?? existing.buys5m ?? 0),
-priceChange5m: Number(pair.priceChange?.m5 ?? existing.priceChange5m ?? 0),
+mcap: Number(
+(pair.marketCap || pair.fdv) ?? existing.mcap ?? 0
+),
+liquidityUsd: Number(
+(pair.liquidity?.usd ?? existing.liquidityUsd) ?? 0
+),
+buys5m: Number((pair.txns?.m5?.buys ?? existing.buys5m) ?? 0),
+priceChange5m: Number(
+(pair.priceChange?.m5 ?? existing.priceChange5m) ?? 0
+),
 lastCheckedAt: new Date().toISOString(),
 });
 }
