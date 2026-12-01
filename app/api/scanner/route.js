@@ -3,7 +3,7 @@ import { NextResponse } from "next/server";
 
 export const dynamic = "force-dynamic";
 
-const DEX_QUERIES = [
+const ELYSIUM_QUERIES = [
 "elysium",
 "montra",
 "whype",
@@ -18,7 +18,33 @@ const DEX_QUERIES = [
 "pepe",
 ];
 
-const TRUSTED_QUOTES = new Set([
+const SOLANA_QUERIES = [
+"solana",
+"pump",
+"raydium",
+"pumpswap",
+"cat",
+"meme",
+"ai",
+"dog",
+"pepe",
+"pengu",
+];
+
+const SOLANA_CAT_QUERIES = [
+"cat solana",
+"kitty solana",
+"kitten solana",
+"meow solana",
+"neko solana",
+"purr solana",
+"popcat",
+"mew",
+];
+
+const CAT_REGEX = /\b(cat|cats|kitty|kitties|kitten|meow|neko|feline|paw|paws|purr|tabby|tom|mew|popcat)\b/i;
+
+const ELYSIUM_QUOTES = new Set([
 "WHYPE",
 "HYPE",
 "USDC",
@@ -28,32 +54,58 @@ const TRUSTED_QUOTES = new Set([
 "KNTQ",
 ]);
 
+const SOLANA_QUOTES = new Set(["SOL", "WSOL", "USDC", "USDT"]);
+
 const TOP_COIL_LIMIT = 3;
-const MIN_LIQUIDITY_USD = 4500;
-const DEEP_LIQUIDITY_USD = 15_000;
-const MAX_LIQUIDITY_TO_MCAP = 2.5;
 const IDEAL_MIN_MCAP_USD = 25_000;
 const IDEAL_MAX_MCAP_USD = 100_000;
 const FALLBACK_MAX_MCAP_USD = 250_000;
+const MAX_LIQUIDITY_TO_MCAP = 2.5;
 const MIN_PAIR_AGE_MS = 15 * 60 * 1000; // 15m post-sniper shakeout
 const FRESH_LAUNCH_WINDOW_MS = 24 * 60 * 60 * 1000; // 24h fresh launch window
 const MAX_PREFERRED_AGE_MS = 5 * 24 * 60 * 60 * 1000; // 5d preferred age cap
-const STORAGE_KEY = "elysium_montra_auto_watchlist_v4";
 const memoryStore = new Map();
+
+function normalizeMode(raw) {
+const m = String(raw || "elysium").toLowerCase().trim();
+if (m === "solana") return "solana";
+if (m === "solana-cats" || m === "solanacats") return "solana-cats";
+return "elysium";
+}
+
+function storageKeyFor(mode) {
+return `scanner_watchlist_v5_${mode}`;
+}
 
 function num(v, fallback = 0) {
 const n = Number(v);
 return Number.isFinite(n) ? n : fallback;
 }
 
-function normAddr(v) {
+function normEvmAddr(v) {
 if (!v || typeof v !== "string") return "";
 const m = v.trim().match(/0x[a-fA-F0-9]{40}/);
 return m ? m[0].toLowerCase() : "";
 }
 
-function safeDexUrl(pair, pairAddress) {
+function normSolAddr(v) {
+if (!v || typeof v !== "string") return "";
+const m = v.trim().match(/[1-9A-HJ-NP-Za-km-z]{32,44}/);
+return m ? m[0] : "";
+}
+
+function normAddrByChain(v, isSolana) {
+return isSolana ? normSolAddr(v) : normEvmAddr(v);
+}
+
+function safeDexUrl(pair, chainId, pairAddress) {
 const rawUrl = typeof pair?.url === "string" ? pair.url.trim() : "";
+if (chainId === "solana") {
+if (/^https:\/\/dexscreener\.com\/solana\/[1-9A-HJ-NP-Za-km-z]{32,44}/i.test(rawUrl)) {
+return rawUrl;
+}
+return pairAddress ? `https://dexscreener.com/solana/${pairAddress}` : null;
+}
 if (/^https:\/\/dexscreener\.com\/elysium\/0x[a-fA-F0-9]{40}/i.test(rawUrl)) {
 return rawUrl;
 }
@@ -84,20 +136,18 @@ clearTimeout(id);
 }
 }
 
-async function loadCoins() {
+async function loadCoins(mode) {
+const key = storageKeyFor(mode);
 const kvUrl =
 process.env.KV_REST_API_URL || process.env.UPSTASH_REDIS_REST_URL;
 const kvToken =
 process.env.KV_REST_API_TOKEN || process.env.UPSTASH_REDIS_REST_TOKEN;
 if (kvUrl && kvToken) {
 try {
-const res = await fetch(
-`${kvUrl}/get/${encodeURIComponent(STORAGE_KEY)}`,
-{
+const res = await fetch(`${kvUrl}/get/${encodeURIComponent(key)}`, {
 headers: { Authorization: `Bearer ${kvToken}` },
 cache: "no-store",
-}
-);
+});
 if (res.ok) {
 const d = await res.json();
 if (typeof d?.result === "string") return JSON.parse(d.result);
@@ -105,19 +155,20 @@ if (Array.isArray(d?.result)) return d.result;
 }
 } catch {}
 }
-return memoryStore.get(STORAGE_KEY) || [];
+return memoryStore.get(key) || [];
 }
 
-async function saveCoins(list) {
+async function saveCoins(mode, list) {
+const key = storageKeyFor(mode);
 const clean = Array.isArray(list) ? list.slice(0, TOP_COIL_LIMIT) : [];
-memoryStore.set(STORAGE_KEY, clean);
+memoryStore.set(key, clean);
 const kvUrl =
 process.env.KV_REST_API_URL || process.env.UPSTASH_REDIS_REST_URL;
 const kvToken =
 process.env.KV_REST_API_TOKEN || process.env.UPSTASH_REDIS_REST_TOKEN;
 if (kvUrl && kvToken) {
 try {
-await fetch(`${kvUrl}/set/${encodeURIComponent(STORAGE_KEY)}`, {
+await fetch(`${kvUrl}/set/${encodeURIComponent(key)}`, {
 method: "POST",
 headers: {
 Authorization: `Bearer ${kvToken}`,
@@ -129,11 +180,110 @@ body: JSON.stringify(JSON.stringify(clean)),
 }
 }
 
-function evaluatePair(pair) {
-const tokenAddress = normAddr(pair?.baseToken?.address);
-const pairAddress = normAddr(pair?.pairAddress);
-const dexUrl = safeDexUrl(pair, pairAddress);
+async function fetchRugCheckSafety(mint) {
+const data = await fetchJson(
+`https://api.rugcheck.xyz/v1/tokens/${encodeURIComponent(mint)}/report/summary`,
+2800
+);
+
+if (!data || typeof data !== "object") {
+return {
+checked: false,
+bundleSafe: true,
+clusterSafe: true,
+multiWalletSafe: true,
+authoritySafe: true,
+top10Pct: null,
+insidersCount: 0,
+rugScore: null,
+flags: ["RugCheck unavailable — verify manually"],
+};
+}
+
+const risks = Array.isArray(data?.risks) ? data.risks : [];
+const topHolders = Array.isArray(data?.topHolders) ? data.topHolders : [];
+const rugScore = num(data?.score, 0);
+const insidersDetected = num(data?.insidersDetected, 0);
+
+let hasBundleRisk = false;
+let hasClusterRisk = insidersDetected > 0;
+let hasAuthorityRisk = false;
+let hasDangerRisk = false;
+const flagLabels = [];
+
+for (const r of risks) {
+const name = String(r?.name || "");
+const desc = String(r?.description || "");
+const level = String(r?.level || "").toLowerCase();
+const text = `${name} ${desc}`.toLowerCase();
+
+if (level === "danger" || level === "critical") {
+hasDangerRisk = true;
+}
+if (/(bundle|bundled|same block|snipe|sniper|launch manip)/i.test(text)) {
+hasBundleRisk = true;
+if (name) flagLabels.push(name);
+}
+if (/(insider|cluster|linked|related wallet|network|creator|dev)/i.test(text)) {
+hasClusterRisk = true;
+if (name) flagLabels.push(name);
+}
+if (/(mint authority|freeze authority|mutable|unlocked|removable liq)/i.test(text)) {
+hasAuthorityRisk = true;
+if (name) flagLabels.push(name);
+}
+if (/(high holder|top 10|concentration|ownership)/i.test(text)) {
+hasClusterRisk = true;
+if (name) flagLabels.push(name);
+}
+}
+
+const nonLpHolders = topHolders.filter((h) => !h?.isLiquidityPool && !h?.insider);
+const top10Pct =
+nonLpHolders.length > 0
+? Number(
+nonLpHolders
+.slice(0, 10)
+.reduce((acc, h) => acc + num(h?.pct, 0), 0)
+.toFixed(1)
+)
+: null;
+
+if (top10Pct !== null && top10Pct > 35) {
+hasClusterRisk = true;
+flagLabels.push(`Top10 holders ${top10Pct}%`);
+}
+
+const bundleSafe = !hasBundleRisk && !hasDangerRisk;
+const clusterSafe = !hasClusterRisk && (top10Pct === null || top10Pct <= 35);
+const authoritySafe = !hasAuthorityRisk;
+const multiWalletSafe =
+bundleSafe &&
+clusterSafe &&
+insidersDetected === 0 &&
+(top10Pct === null || top10Pct <= 28);
+
+return {
+checked: true,
+bundleSafe,
+clusterSafe,
+multiWalletSafe,
+authoritySafe,
+top10Pct,
+insidersCount: insidersDetected,
+rugScore,
+flags: Array.from(new Set(flagLabels)).slice(0, 3),
+};
+}
+
+function evaluatePair(pair, mode, rugSafety = null) {
+const isSolana = mode !== "elysium";
+const chainId = isSolana ? "solana" : "elysium";
+const tokenAddress = normAddrByChain(pair?.baseToken?.address, isSolana);
+const pairAddress = normAddrByChain(pair?.pairAddress, isSolana);
+const dexUrl = safeDexUrl(pair, chainId, pairAddress);
 const symbol = pair?.baseToken?.symbol || "TOKEN";
+const name = pair?.baseToken?.name || symbol;
 const quoteSymbol = (pair?.quoteToken?.symbol || "").toUpperCase();
 const mcap = num(pair?.marketCap ?? pair?.fdv, 0);
 const liquidityUsd = num(pair?.liquidity?.usd, 0);
@@ -141,6 +291,7 @@ const quoteLiq = num(pair?.liquidity?.quote, 0);
 const chg5m = num(pair?.priceChange?.m5, 0);
 const chg1h = num(pair?.priceChange?.h1, 0);
 const chg24h = num(pair?.priceChange?.h24, 0);
+const vol5m = num(pair?.volume?.m5, 0);
 const vol1h = num(pair?.volume?.h1, 0);
 const vol24h = num(pair?.volume?.h24, 0);
 const createdAt = num(pair?.pairCreatedAt, 0);
@@ -157,6 +308,15 @@ const totalTxns = recentTxns + b24 + s24;
 const hasActivity = totalTxns >= 15 || vol1h >= 250 || vol24h >= 1000;
 const hasRecentFlow = recentTxns > 0 || vol1h >= 250;
 
+// Heuristic multi-wallet wash/bundle pattern check (for both chains)
+const avg1hTradeUsd = b1 + s1 > 0 ? vol1h / (b1 + s1) : 0;
+const suspiciousSplitBurst =
+isSolana &&
+b1 >= 35 &&
+s1 <= 2 &&
+vol1h > 5000 &&
+avg1hTradeUsd > 250;
+
 const hasKnownAge = createdAt > 0;
 const ageMs = hasKnownAge ? Date.now() - createdAt : FRESH_LAUNCH_WINDOW_MS;
 const ageLabel = formatAge(createdAt);
@@ -171,13 +331,17 @@ const r24 = Number((b24 / Math.max(s24, 1)).toFixed(2));
 const liqRatio = mcap > 0 ? liquidityUsd / mcap : 0;
 const liqPct = Number((liqRatio * 100).toFixed(1));
 
-const trustedQuote = !quoteSymbol || TRUSTED_QUOTES.has(quoteSymbol);
+const trustedQuotes = isSolana ? SOLANA_QUOTES : ELYSIUM_QUOTES;
+const minLiqReq = isSolana ? 9500 : 4500;
+const deepLiqReq = isSolana ? 20_000 : 15_000;
+
+const trustedQuote = !quoteSymbol || trustedQuotes.has(quoteSymbol);
 const validContract = Boolean(tokenAddress && pairAddress && dexUrl);
 const liqOk =
-liquidityUsd >= MIN_LIQUIDITY_USD &&
+liquidityUsd >= minLiqReq &&
 liqRatio <= MAX_LIQUIDITY_TO_MCAP &&
 (pair?.liquidity?.quote === undefined || quoteLiq > 0);
-const deepLiq = liquidityUsd >= DEEP_LIQUIDITY_USD;
+const deepLiq = liquidityUsd >= deepLiqReq;
 
 const inIdeal10xZone =
 mcap >= IDEAL_MIN_MCAP_USD && mcap <= IDEAL_MAX_MCAP_USD;
@@ -192,6 +356,19 @@ chg5m < -20 ||
 liqRatio > MAX_LIQUIDITY_TO_MCAP;
 const alreadyExploded = chg5m > 120 || chg1h > 120 || chg24h > 300;
 
+const bundleSafe = isSolana
+? Boolean(rugSafety?.bundleSafe ?? true) && !sniperDump
+: !sniperDump;
+const clusterSafe = isSolana
+? Boolean(rugSafety?.clusterSafe ?? true)
+: liqRatio <= MAX_LIQUIDITY_TO_MCAP;
+const multiWalletSafe = isSolana
+? Boolean(rugSafety?.multiWalletSafe ?? true) && !suspiciousSplitBurst
+: !sniperDump && !heavy1hSells;
+const authoritySafe = isSolana
+? Boolean(rugSafety?.authoritySafe ?? true)
+: validContract && trustedQuote;
+
 let score = 32;
 const notes = [];
 
@@ -204,12 +381,25 @@ notes.push(
 score += 6;
 }
 
+if (isSolana) {
+if (!bundleSafe || !authoritySafe) {
+score -= 40;
+notes.push("Bundle/authority risk");
+} else if (!clusterSafe || !multiWalletSafe) {
+score -= 28;
+notes.push("Cluster/multi-wallet risk");
+} else if (rugSafety?.checked) {
+score += 12;
+notes.push("Clean bundle & cluster");
+}
+}
+
 if (!sniperShakeoutDone) {
 score -= 35;
 notes.push(`Sniper phase (${ageLabel})`);
 } else if (sniperDump) {
 score -= 35;
-notes.push("Dump / rug risk");
+notes.push("Post-grad / dump risk");
 } else if (isFreshLaunch) {
 score += 18;
 notes.push(`Fresh launch (${ageLabel})`);
@@ -256,7 +446,7 @@ chg1h >= -12 &&
 chg1h <= 55;
 
 if (isTightCoil) {
-score += 18;
+score += 16;
 notes.push("Tight coil");
 } else if (alreadyExploded) {
 score -= 22;
@@ -267,7 +457,7 @@ notes.push("Flat 5m/1h");
 }
 
 if (!heavy1hSells && (r1 >= 1.0 || r24 >= 1.1)) {
-score += 12;
+score += 10;
 notes.push("Buy flow");
 } else if (heavy1hSells) {
 score -= 24;
@@ -279,6 +469,10 @@ score = Math.max(0, Math.min(100, score));
 const qualified =
 validContract &&
 trustedQuote &&
+bundleSafe &&
+clusterSafe &&
+multiWalletSafe &&
+authoritySafe &&
 !sniperDump &&
 !heavy1hSells &&
 !alreadyExploded &&
@@ -291,6 +485,8 @@ score >= 68;
 const badge =
 !validContract ||
 !trustedQuote ||
+!bundleSafe ||
+!authoritySafe ||
 sniperDump ||
 !liqOk ||
 heavy1hSells ||
@@ -313,43 +509,67 @@ const buyAlert = strongBuySetup
 level: "STRONG_BUY",
 label: `ALERT · STRONG SETUP (${score}/100)`,
 action:
-"Fresh post-sniper coil + deep liq + buy flow. Verify DexScreener chart & LP before entry.",
+"Fresh post-sniper coil + clean bundle/cluster checks + deep liq. Verify live chart & holders before entry.",
 }
 : qualified
 ? {
 level: "PROBE_BUY",
 label: `ALERT · PROBE ZONE (${score}/100)`,
 action:
-"Meets $25K-$100K coil rules. Confirm live candles & liquidity depth on DexScreener first.",
+"Passes $25K-$100K coil & wallet safety checks. Confirm live candles & top traders before entry.",
 }
 : badge === "WATCH"
 ? {
 level: "MONITOR",
 label: `MONITOR ONLY (${score}/100)`,
-action: "Wait for stronger 1h/5m buy flow or cleaner entry range.",
+action:
+!clusterSafe || !multiWalletSafe
+? "Hold off — elevated holder cluster or multi-wallet concentration detected."
+: "Wait for stronger 1h/5m buy flow or cleaner $25K-$100K range.",
 }
 : {
 level: "AVOID",
 label: `NO BUY · CAUTION (${score}/100)`,
-action: "Do not enter — failed liquidity, flow, or post-sniper check.",
+action:
+"Do not enter — failed bundle/cluster safety, liquidity, or post-sniper check.",
 };
 
+const bundleSummaryText = isSolana
+? `Bundle: ${bundleSafe ? "PASS" : "FLAG"} · Cluster: ${clusterSafe ? "PASS" : "FLAG"} · Multi-Wallet: ${multiWalletSafe ? "PASS" : "FLAG"}${
+rugSafety?.top10Pct !== null && rugSafety?.top10Pct !== undefined
+? ` (Top10 ${rugSafety.top10Pct}%)`
+: ""
+}`
+: `Post-sniper: ${sniperShakeoutDone ? "PASS" : "WAIT"} · Liq/MCap: ${liqPct}% · Flow: ${!heavy1hSells ? "CLEAN" : "SELLS"}`;
+
 return {
+mode,
+chainId,
 tokenAddress,
 pairAddress,
 symbol,
+name,
 quoteSymbol,
 ageLabel,
 isFreshLaunch,
 dexUrl,
+rugCheckUrl: isSolana
+? `https://rugcheck.xyz/tokens/${tokenAddress}`
+: null,
+bubblemapsUrl: isSolana
+? `https://app.bubblemaps.io/sol/token/${tokenAddress}`
+: null,
 mcap,
 liquidityUsd,
 priceChange: { m5: chg5m, h1: chg1h, h24: chg24h },
-volume: { h1: vol1h, h24: vol24h },
-checks: {
-liqDepthOk: liqOk,
-flowOk: hasRecentFlow && !heavy1hSells,
-pairSafeOk: validContract && trustedQuote && !sniperDump,
+volume: { m5: vol5m, h1: vol1h, h24: vol24h },
+safety: {
+bundleSafe,
+clusterSafe,
+multiWalletSafe,
+authoritySafe,
+top10Pct: rugSafety?.top10Pct ?? null,
+flags: rugSafety?.flags || [],
 },
 summary: {
 liquidity: liqOk
@@ -360,9 +580,11 @@ sellPressure: !hasRecentFlow
 : heavy1hSells
 ? `Heavy 1h sells (${r1}x)`
 : `Flow 5m ${r5}x · 1h ${r1}x · 24h ${r24}x`,
+bundleCluster: bundleSummaryText,
 chart1h24h: notes.slice(0, 3).join(" · ") || "Coiling setup",
-verifyReminder:
-"Verify on DexScreener: Liq depth · Buy/Sell flow · Contract & LP safety",
+verifyReminder: isSolana
+? "Verify on DexScreener, RugCheck & Bubblemaps: Liq · Flow · Linked Wallets"
+: "Verify on DexScreener: Liq depth · Buy/Sell flow · Contract & LP safety",
 },
 score,
 badge,
@@ -373,29 +595,45 @@ buyAlert,
 
 export async function DELETE(req) {
 const { searchParams } = new URL(req.url);
-const addr = normAddr(searchParams.get("address"));
+const mode = normalizeMode(searchParams.get("mode"));
+const isSolana = mode !== "elysium";
+const addr = normAddrByChain(searchParams.get("address"), isSolana);
 if (!addr) {
 return NextResponse.json(
 { ok: false, error: "Missing address" },
 { status: 400 }
 );
 }
-const current = await loadCoins();
-const next = current.filter((c) => normAddr(c?.tokenAddress) !== addr);
-await saveCoins(next);
-return NextResponse.json({ ok: true, coins: next });
+const current = await loadCoins(mode);
+const next = current.filter(
+(c) => normAddrByChain(c?.tokenAddress, isSolana) !== addr
+);
+await saveCoins(mode, next);
+return NextResponse.json({ ok: true, mode, coins: next });
 }
 
-export async function GET() {
-const saved = await loadCoins();
+export async function GET(req) {
+const { searchParams } = new URL(req.url);
+const mode = normalizeMode(searchParams.get("mode"));
+const isSolana = mode !== "elysium";
+const targetChainId = isSolana ? "solana" : "elysium";
+
+const saved = await loadCoins(mode);
 const savedMap = new Map();
 for (const c of saved) {
-const k = normAddr(c?.tokenAddress);
+const k = normAddrByChain(c?.tokenAddress, isSolana);
 if (k) savedMap.set(k, c);
 }
 
+const queries =
+mode === "solana-cats"
+? SOLANA_CAT_QUERIES
+: mode === "solana"
+? SOLANA_QUERIES
+: ELYSIUM_QUERIES;
+
 const results = await Promise.all(
-DEX_QUERIES.map((q) =>
+queries.map((q) =>
 fetchJson(
 `https://api.dexscreener.com/latest/dex/search?q=${encodeURIComponent(q)}`
 )
@@ -406,11 +644,17 @@ const bestPairs = new Map();
 for (const data of results) {
 if (!Array.isArray(data?.pairs)) continue;
 for (const p of data.pairs) {
-if (p?.chainId !== "elysium") continue;
-const addr = normAddr(p?.baseToken?.address);
-const pairAddr = normAddr(p?.pairAddress);
+if (p?.chainId !== targetChainId) continue;
+const addr = normAddrByChain(p?.baseToken?.address, isSolana);
+const pairAddr = normAddrByChain(p?.pairAddress, isSolana);
 const liq = num(p?.liquidity?.usd, 0);
 if (!addr || !pairAddr || liq <= 0) continue;
+
+if (mode === "solana-cats") {
+const label = `${p?.baseToken?.symbol || ""} ${p?.baseToken?.name || ""}`;
+if (!CAT_REGEX.test(label)) continue;
+}
+
 const prev = bestPairs.get(addr);
 if (!prev || liq > num(prev?.liquidity?.usd, 0)) {
 bestPairs.set(addr, p);
@@ -418,8 +662,26 @@ bestPairs.set(addr, p);
 }
 }
 
-const evaluated = Array.from(bestPairs.values())
-.map(evaluatePair)
+const candidatePairs = Array.from(bestPairs.values())
+.sort((a, b) => num(b?.liquidity?.usd, 0) - num(a?.liquidity?.usd, 0))
+.slice(0, isSolana ? 14 : 30);
+
+let evaluated = [];
+
+if (isSolana) {
+const checked = await Promise.all(
+candidatePairs.map(async (p) => {
+const mint = normSolAddr(p?.baseToken?.address);
+const rugSafety = await fetchRugCheckSafety(mint);
+return evaluatePair(p, mode, rugSafety);
+})
+);
+evaluated = checked;
+} else {
+evaluated = candidatePairs.map((p) => evaluatePair(p, mode, null));
+}
+
+evaluated = evaluated
 .filter(
 (c) =>
 c.tokenAddress &&
@@ -455,7 +717,9 @@ c.mcap <= FALLBACK_MAX_MCAP_USD
 
 const refreshedSaved = [];
 for (const [addr] of savedMap.entries()) {
-const fresh = evaluated.find((c) => normAddr(c.tokenAddress) === addr);
+const fresh = evaluated.find(
+(c) => normAddrByChain(c.tokenAddress, isSolana) === addr
+);
 if (fresh && fresh.badge !== "CAUTION" && fresh.dexUrl) {
 refreshedSaved.push(fresh);
 }
@@ -472,7 +736,7 @@ const dedupedTop3 = [];
 const seen = new Set();
 
 for (const item of pool) {
-const addr = normAddr(item.tokenAddress);
+const addr = normAddrByChain(item.tokenAddress, isSolana);
 if (!addr || seen.has(addr)) continue;
 seen.add(addr);
 dedupedTop3.push(item);
@@ -481,7 +745,7 @@ if (dedupedTop3.length === TOP_COIL_LIMIT) break;
 
 if (dedupedTop3.length < TOP_COIL_LIMIT) {
 for (const item of evaluated) {
-const addr = normAddr(item.tokenAddress);
+const addr = normAddrByChain(item.tokenAddress, isSolana);
 if (!addr || seen.has(addr) || item.badge === "CAUTION") continue;
 seen.add(addr);
 dedupedTop3.push(item);
@@ -490,10 +754,11 @@ if (dedupedTop3.length === TOP_COIL_LIMIT) break;
 }
 
 const finalList = dedupedTop3.slice(0, TOP_COIL_LIMIT);
-await saveCoins(finalList);
+await saveCoins(mode, finalList);
 
 return NextResponse.json({
 ok: true,
+mode,
 discovered: evaluated.length,
 matches: finalList.filter((c) => c.qualified).length,
 coins: finalList,
