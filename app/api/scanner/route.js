@@ -18,9 +18,12 @@ const DEX_QUERIES = [
 "pepe",
 ];
 
+const TOP_COIL_LIMIT = 3;
 const MIN_LIQUIDITY_USD = 4500;
+const MAX_LIQUIDITY_TO_MCAP = 2.5;
 const MIN_MCAP_USD = 7500;
 const MAX_MCAP_USD = 250_000;
+const MIN_PAIR_AGE_MS = 10 * 60 * 1000;
 const STORAGE_KEY = "elysium_montra_auto_watchlist_v3";
 const memoryStore = new Map();
 
@@ -73,7 +76,7 @@ return memoryStore.get(STORAGE_KEY) || [];
 }
 
 async function saveCoins(list) {
-const clean = Array.isArray(list) ? list.slice(0, 150) : [];
+const clean = Array.isArray(list) ? list.slice(0, TOP_COIL_LIMIT) : [];
 memoryStore.set(STORAGE_KEY, clean);
 const kvUrl =
 process.env.KV_REST_API_URL || process.env.UPSTASH_REDIS_REST_URL;
@@ -105,6 +108,7 @@ const chg1h = num(pair?.priceChange?.h1, 0);
 const chg24h = num(pair?.priceChange?.h24, 0);
 const vol1h = num(pair?.volume?.h1, 0);
 const vol24h = num(pair?.volume?.h24, 0);
+const createdAt = num(pair?.pairCreatedAt, 0);
 
 const b5 = num(pair?.txns?.m5?.buys, 0);
 const s5 = num(pair?.txns?.m5?.sells, 0);
@@ -115,100 +119,101 @@ const s24 = num(pair?.txns?.h24?.sells, 0);
 
 const recentTxns = b5 + s5 + b1 + s1;
 const totalTxns = recentTxns + b24 + s24;
-const hasActivity = totalTxns > 0 || vol1h >= 250 || vol24h >= 1000;
+const hasActivity = totalTxns >= 15 || vol1h >= 250 || vol24h >= 1000;
 const hasRecentFlow = recentTxns > 0 || vol1h >= 250;
+
+const ageMs = createdAt > 0 ? Date.now() - createdAt : MIN_PAIR_AGE_MS;
+const sniperShakeoutDone = ageMs >= MIN_PAIR_AGE_MS;
 
 const r5 = Number((b5 / Math.max(s5, 1)).toFixed(2));
 const r1 = Number((b1 / Math.max(s1, 1)).toFixed(2));
 const r24 = Number((b24 / Math.max(s24, 1)).toFixed(2));
-const liqPct =
-mcap > 0 ? Number(((liquidityUsd / mcap) * 100).toFixed(1)) : 0;
+const liqRatio = mcap > 0 ? liquidityUsd / mcap : 0;
+const liqPct = Number((liqRatio * 100).toFixed(1));
 
-const liqOk = liquidityUsd >= MIN_LIQUIDITY_USD;
+const liqOk =
+liquidityUsd >= MIN_LIQUIDITY_USD && liqRatio <= MAX_LIQUIDITY_TO_MCAP;
 const inCap = mcap >= MIN_MCAP_USD && mcap <= MAX_MCAP_USD;
 const heavy1hSells = s1 > b1 && r1 < 1.0;
+const sniperDump =
+!sniperShakeoutDone || chg1h < -25 || chg5m < -20 || liqRatio > MAX_LIQUIDITY_TO_MCAP;
+const alreadySpiked = chg5m > 120 || chg1h > 250;
 
-let score = 40;
+let score = 35;
 const notes = [];
 
-if (!hasActivity) {
-score -= 20;
-notes.push("Quiet / 0 txns");
+if (!sniperShakeoutDone) {
+score -= 35;
+notes.push("Sniper phase");
+} else if (sniperDump) {
+score -= 35;
+notes.push("Dump / rug risk");
 } else {
-score += 8;
-notes.push(`${totalTxns} txns`);
+score += 12;
+notes.push("Post-sniper");
 }
 
 if (inCap) {
-score += 12;
+score += 14;
 notes.push("Micro-cap");
-} else if (mcap > 0 && mcap < MIN_MCAP_USD) {
-score -= 10;
-notes.push("Tiny cap");
+} else {
+score -= 18;
+notes.push(mcap < MIN_MCAP_USD ? "Tiny cap" : "Over cap");
 }
 
 if (liqOk) {
-score += 10;
+score += 12;
 notes.push(`Liq $${Math.round(liquidityUsd).toLocaleString()}`);
 } else {
-score -= 20;
-notes.push("Low liq");
+score -= 25;
+notes.push("Bad/thin liq");
 }
 
-if (!hasRecentFlow && hasActivity) {
+const isTightCoil =
+hasRecentFlow &&
+!sniperDump &&
+!alreadySpiked &&
+Math.abs(chg5m) <= 18 &&
+chg1h >= -12 &&
+chg1h <= 55;
+
+if (isTightCoil) {
+score += 18;
+notes.push("Tight coil");
+} else if (!hasRecentFlow && hasActivity) {
 score -= 14;
 notes.push("Flat 5m/1h");
-}
-
-if (
-hasRecentFlow &&
-chg1h >= -15 &&
-chg1h <= 95 &&
-chg5m >= -15 &&
-chg5m <= 60
-) {
-score += 14;
-notes.push("1h/5m coil");
-} else if (chg1h < -10 || chg24h < -15) {
-score -= 14;
-notes.push("Pullback");
-} else if (chg5m > 150) {
+} else if (alreadySpiked) {
 score -= 16;
-notes.push("5m spike");
+notes.push("Extended spike");
 }
 
-if (chg24h > 0 && chg24h <= 250 && hasActivity) {
-score += 10;
-notes.push("Healthy 24h");
-} else if (chg24h > 400) {
-score -= 15;
-notes.push("Extended 24h");
-}
-
-if (hasActivity && !heavy1hSells && (r1 >= 1.0 || r24 >= 1.1)) {
-score += 10;
-notes.push("Buy flow");
+if (!heavy1hSells && (r1 >= 1.0 || r24 >= 1.1)) {
+score += 12;
+notes.push("Buy pressure");
 } else if (heavy1hSells) {
-score -= 22;
+score -= 24;
 notes.push("Sell pressure");
 }
 
-if (vol1h >= 1000 || vol24h >= 2500) score += 6;
+if (chg24h >= -15 && chg24h <= 220 && hasActivity) {
+score += 7;
+}
 
 score = Math.max(0, Math.min(100, score));
 
 const qualified =
-hasActivity &&
-hasRecentFlow &&
+!sniperDump &&
+!heavy1hSells &&
+!alreadySpiked &&
 liqOk &&
 inCap &&
-!heavy1hSells &&
-chg1h >= -15 &&
-chg5m <= 150 &&
-score >= 75;
+hasActivity &&
+hasRecentFlow &&
+score >= 65;
 
 const badge =
-!liqOk || heavy1hSells || score < 55
+sniperDump || !liqOk || heavy1hSells || score < 50
 ? "CAUTION"
 : qualified
 ? "MATCH"
@@ -229,13 +234,13 @@ volume: { h1: vol1h, h24: vol24h },
 summary: {
 liquidity: liqOk
 ? `$${Math.round(liquidityUsd).toLocaleString()} (${liqPct}%)`
-: `Low ($${Math.round(liquidityUsd).toLocaleString()})`,
-sellPressure: !hasActivity
-? "No recent txns"
+: `Check liq ($${Math.round(liquidityUsd).toLocaleString()})`,
+sellPressure: !hasRecentFlow
+? "Flat recent flow"
 : heavy1hSells
 ? `Heavy 1h sells (${r1}x)`
 : `Flow 5m ${r5}x · 1h ${r1}x · 24h ${r24}x`,
-chart1h24h: notes.slice(0, 3).join(" · ") || "Active pair",
+chart1h24h: notes.slice(0, 3).join(" · ") || "Coiling setup",
 },
 score,
 badge,
@@ -260,10 +265,11 @@ return NextResponse.json({ ok: true, coins: next });
 
 export async function GET() {
 const saved = await loadCoins();
-const map = new Map();
+const removedGuard = new Set();
+const savedMap = new Map();
 for (const c of saved) {
 const k = normAddr(c?.tokenAddress);
-if (k) map.set(k, c);
+if (k && !removedGuard.has(k)) savedMap.set(k, c);
 }
 
 const results = await Promise.all(
@@ -291,30 +297,54 @@ bestPairs.set(addr, p);
 }
 }
 
-for (const [k, prev] of map.entries()) {
-const fresh = bestPairs.get(k);
-if (fresh) map.set(k, evaluatePair(fresh));
-else map.set(k, prev);
-}
-
 const evaluated = Array.from(bestPairs.values())
 .map(evaluatePair)
 .filter((c) => c.tokenAddress && c.mcap > 0)
 .sort((a, b) => b.score - a.score);
 
-const matches = evaluated.filter((c) => c.qualified).slice(0, 8);
-const picks = matches.length > 0 ? matches : evaluated.slice(0, 6);
-for (const pick of picks) {
-map.set(normAddr(pick.tokenAddress), pick);
+const cleanCandidates = evaluated.filter(
+(c) => c.badge !== "CAUTION" && c.mcap >= MIN_MCAP_USD && c.mcap <= MAX_MCAP_USD
+);
+
+// Re-evaluate previously saved coins with fresh data and drop any that turned into CAUTION/bad setups
+const refreshedSaved = [];
+for (const [addr] of savedMap.entries()) {
+const fresh = evaluated.find((c) => normAddr(c.tokenAddress) === addr);
+if (fresh && fresh.badge !== "CAUTION") {
+refreshedSaved.push(fresh);
+}
 }
 
-const finalList = Array.from(map.values()).sort((a, b) => b.score - a.score);
+const pool = [...cleanCandidates, ...refreshedSaved];
+const dedupedTop3 = [];
+const seen = new Set();
+
+for (const item of pool) {
+const addr = normAddr(item.tokenAddress);
+if (!addr || seen.has(addr)) continue;
+seen.add(addr);
+dedupedTop3.push(item);
+if (dedupedTop3.length === TOP_COIL_LIMIT) break;
+}
+
+// Fallback only if fewer than 3 clean coins exist, still avoiding CAUTION dumps
+if (dedupedTop3.length < TOP_COIL_LIMIT) {
+for (const item of evaluated) {
+const addr = normAddr(item.tokenAddress);
+if (!addr || seen.has(addr) || item.badge === "CAUTION") continue;
+seen.add(addr);
+dedupedTop3.push(item);
+if (dedupedTop3.length === TOP_COIL_LIMIT) break;
+}
+}
+
+const finalList = dedupedTop3.slice(0, TOP_COIL_LIMIT);
 await saveCoins(finalList);
 
 return NextResponse.json({
 ok: true,
 discovered: evaluated.length,
-matches: matches.length,
+matches: finalList.filter((c) => c.qualified).length,
 coins: finalList,
 });
 }
