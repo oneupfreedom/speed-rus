@@ -21,8 +21,9 @@ const DEX_QUERIES = [
 const TOP_COIL_LIMIT = 3;
 const MIN_LIQUIDITY_USD = 4500;
 const MAX_LIQUIDITY_TO_MCAP = 2.5;
-const MIN_MCAP_USD = 7500;
-const MAX_MCAP_USD = 250_000;
+const IDEAL_MIN_MCAP_USD = 25_000;
+const IDEAL_MAX_MCAP_USD = 100_000;
+const FALLBACK_MAX_MCAP_USD = 250_000;
 const MIN_PAIR_AGE_MS = 10 * 60 * 1000;
 const STORAGE_KEY = "elysium_montra_auto_watchlist_v3";
 const memoryStore = new Map();
@@ -133,10 +134,16 @@ const liqPct = Number((liqRatio * 100).toFixed(1));
 
 const liqOk =
 liquidityUsd >= MIN_LIQUIDITY_USD && liqRatio <= MAX_LIQUIDITY_TO_MCAP;
-const inCap = mcap >= MIN_MCAP_USD && mcap <= MAX_MCAP_USD;
+const inIdeal10xZone =
+mcap >= IDEAL_MIN_MCAP_USD && mcap <= IDEAL_MAX_MCAP_USD;
+const inExtendedMicroZone =
+mcap > IDEAL_MAX_MCAP_USD && mcap <= FALLBACK_MAX_MCAP_USD;
 const heavy1hSells = s1 > b1 && r1 < 1.0;
 const sniperDump =
-!sniperShakeoutDone || chg1h < -25 || chg5m < -20 || liqRatio > MAX_LIQUIDITY_TO_MCAP;
+!sniperShakeoutDone ||
+chg1h < -25 ||
+chg5m < -20 ||
+liqRatio > MAX_LIQUIDITY_TO_MCAP;
 const alreadySpiked = chg5m > 120 || chg1h > 250;
 
 let score = 35;
@@ -153,12 +160,18 @@ score += 12;
 notes.push("Post-sniper");
 }
 
-if (inCap) {
-score += 14;
-notes.push("Micro-cap");
+if (inIdeal10xZone) {
+score += 20;
+notes.push("10x zone ($25K-$100K)");
+} else if (inExtendedMicroZone) {
+score -= 10;
+notes.push("Over $100K target");
+} else if (mcap > 0 && mcap < IDEAL_MIN_MCAP_USD) {
+score -= 8;
+notes.push("Under $25K");
 } else {
-score -= 18;
-notes.push(mcap < MIN_MCAP_USD ? "Tiny cap" : "Over cap");
+score -= 22;
+notes.push("Out of range");
 }
 
 if (liqOk) {
@@ -207,7 +220,7 @@ const qualified =
 !heavy1hSells &&
 !alreadySpiked &&
 liqOk &&
-inCap &&
+inIdeal10xZone &&
 hasActivity &&
 hasRecentFlow &&
 score >= 65;
@@ -265,11 +278,10 @@ return NextResponse.json({ ok: true, coins: next });
 
 export async function GET() {
 const saved = await loadCoins();
-const removedGuard = new Set();
 const savedMap = new Map();
 for (const c of saved) {
 const k = normAddr(c?.tokenAddress);
-if (k && !removedGuard.has(k)) savedMap.set(k, c);
+if (k) savedMap.set(k, c);
 }
 
 const results = await Promise.all(
@@ -302,11 +314,20 @@ const evaluated = Array.from(bestPairs.values())
 .filter((c) => c.tokenAddress && c.mcap > 0)
 .sort((a, b) => b.score - a.score);
 
-const cleanCandidates = evaluated.filter(
-(c) => c.badge !== "CAUTION" && c.mcap >= MIN_MCAP_USD && c.mcap <= MAX_MCAP_USD
+const idealCandidates = evaluated.filter(
+(c) =>
+c.badge !== "CAUTION" &&
+c.mcap >= IDEAL_MIN_MCAP_USD &&
+c.mcap <= IDEAL_MAX_MCAP_USD
 );
 
-// Re-evaluate previously saved coins with fresh data and drop any that turned into CAUTION/bad setups
+const cleanMicroCandidates = evaluated.filter(
+(c) =>
+c.badge !== "CAUTION" &&
+c.mcap > IDEAL_MAX_MCAP_USD &&
+c.mcap <= FALLBACK_MAX_MCAP_USD
+);
+
 const refreshedSaved = [];
 for (const [addr] of savedMap.entries()) {
 const fresh = evaluated.find((c) => normAddr(c.tokenAddress) === addr);
@@ -315,7 +336,11 @@ refreshedSaved.push(fresh);
 }
 }
 
-const pool = [...cleanCandidates, ...refreshedSaved];
+const pool = [
+...idealCandidates,
+...refreshedSaved,
+...cleanMicroCandidates,
+];
 const dedupedTop3 = [];
 const seen = new Set();
 
@@ -327,7 +352,6 @@ dedupedTop3.push(item);
 if (dedupedTop3.length === TOP_COIL_LIMIT) break;
 }
 
-// Fallback only if fewer than 3 clean coins exist, still avoiding CAUTION dumps
 if (dedupedTop3.length < TOP_COIL_LIMIT) {
 for (const item of evaluated) {
 const addr = normAddr(item.tokenAddress);
