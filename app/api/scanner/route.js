@@ -3,11 +3,25 @@ import { NextResponse } from "next/server";
 
 export const dynamic = "force-dynamic";
 
-const DEX_QUERIES = ["elysium", "montra", "hype", "knto"];
-const MIN_LIQUIDITY_USD = 3500;
-const MIN_MCAP_USD = 5000;
+const DEX_QUERIES = [
+"elysium",
+"montra",
+"whype",
+"kntq",
+"usdc",
+"usdt",
+"eth",
+"meme",
+"ai",
+"cat",
+"dog",
+"pepe",
+];
+
+const MIN_LIQUIDITY_USD = 4500;
+const MIN_MCAP_USD = 7500;
 const MAX_MCAP_USD = 250_000;
-const STORAGE_KEY = "elysium_montra_auto_watchlist_v2";
+const STORAGE_KEY = "elysium_montra_auto_watchlist_v3";
 const memoryStore = new Map();
 
 function num(v, fallback = 0) {
@@ -35,14 +49,19 @@ clearTimeout(id);
 }
 
 async function loadCoins() {
-const kvUrl = process.env.KV_REST_API_URL || process.env.UPSTASH_REDIS_REST_URL;
-const kvToken = process.env.KV_REST_API_TOKEN || process.env.UPSTASH_REDIS_REST_TOKEN;
+const kvUrl =
+process.env.KV_REST_API_URL || process.env.UPSTASH_REDIS_REST_URL;
+const kvToken =
+process.env.KV_REST_API_TOKEN || process.env.UPSTASH_REDIS_REST_TOKEN;
 if (kvUrl && kvToken) {
 try {
-const res = await fetch(`${kvUrl}/get/${encodeURIComponent(STORAGE_KEY)}`, {
+const res = await fetch(
+`${kvUrl}/get/${encodeURIComponent(STORAGE_KEY)}`,
+{
 headers: { Authorization: `Bearer ${kvToken}` },
 cache: "no-store",
-});
+}
+);
 if (res.ok) {
 const d = await res.json();
 if (typeof d?.result === "string") return JSON.parse(d.result);
@@ -56,8 +75,10 @@ return memoryStore.get(STORAGE_KEY) || [];
 async function saveCoins(list) {
 const clean = Array.isArray(list) ? list.slice(0, 150) : [];
 memoryStore.set(STORAGE_KEY, clean);
-const kvUrl = process.env.KV_REST_API_URL || process.env.UPSTASH_REDIS_REST_URL;
-const kvToken = process.env.KV_REST_API_TOKEN || process.env.UPSTASH_REDIS_REST_TOKEN;
+const kvUrl =
+process.env.KV_REST_API_URL || process.env.UPSTASH_REDIS_REST_URL;
+const kvToken =
+process.env.KV_REST_API_TOKEN || process.env.UPSTASH_REDIS_REST_TOKEN;
 if (kvUrl && kvToken) {
 try {
 await fetch(`${kvUrl}/set/${encodeURIComponent(STORAGE_KEY)}`, {
@@ -92,21 +113,38 @@ const s1 = num(pair?.txns?.h1?.sells, 0);
 const b24 = num(pair?.txns?.h24?.buys, 0);
 const s24 = num(pair?.txns?.h24?.sells, 0);
 
+const totalTxns = b5 + s5 + b1 + s1 + b24 + s24;
+const hasActivity = totalTxns > 0 || vol1h >= 250 || vol24h >= 1000;
+
 const r5 = Number((b5 / Math.max(s5, 1)).toFixed(2));
 const r1 = Number((b1 / Math.max(s1, 1)).toFixed(2));
 const r24 = Number((b24 / Math.max(s24, 1)).toFixed(2));
-const liqPct = mcap > 0 ? Number(((liquidityUsd / mcap) * 100).toFixed(1)) : 0;
+const liqPct =
+mcap > 0 ? Number(((liquidityUsd / mcap) * 100).toFixed(1)) : 0;
 
 const liqOk = liquidityUsd >= MIN_LIQUIDITY_USD;
 const inCap = mcap >= MIN_MCAP_USD && mcap <= MAX_MCAP_USD;
 const heavy1hSells = s1 > b1 && r1 < 1.0;
 
-let score = 50;
+let score = 45;
 const notes = [];
+
+if (!hasActivity) {
+score -= 25;
+notes.push("Quiet / 0 txns");
+} else {
+score += 10;
+notes.push(`${totalTxns} txns`);
+}
+
 if (inCap) {
 score += 15;
 notes.push("Micro-cap");
+} else if (mcap > 0 && mcap < MIN_MCAP_USD) {
+score -= 10;
+notes.push("Tiny cap");
 }
+
 if (liqOk) {
 score += 12;
 notes.push(`Liq $${Math.round(liquidityUsd).toLocaleString()}`);
@@ -114,32 +152,58 @@ notes.push(`Liq $${Math.round(liquidityUsd).toLocaleString()}`);
 score -= 20;
 notes.push("Low liq");
 }
-if (chg1h >= -20 && chg1h <= 95 && chg5m >= -15 && chg5m <= 60) {
-score += 18;
+
+if (
+hasActivity &&
+chg1h >= -20 &&
+chg1h <= 95 &&
+chg5m >= -15 &&
+chg5m <= 60
+) {
+score += 15;
 notes.push("1h/5m coil");
 } else if (chg1h < -35 && chg5m < 0) {
 score -= 22;
 notes.push("1h slide");
+} else if (chg5m > 150) {
+score -= 15;
+notes.push("5m spike");
 }
-if (chg24h > 0 && chg24h <= 250) {
+
+if (chg24h > 0 && chg24h <= 250 && hasActivity) {
 score += 10;
 notes.push("Healthy 24h");
 } else if (chg24h > 400) {
 score -= 15;
 notes.push("Extended 24h");
 }
-if (!heavy1hSells && r1 >= 1.0) {
+
+if (hasActivity && !heavy1hSells && (r1 >= 1.0 || r24 >= 1.0)) {
 score += 12;
 notes.push("Buy flow");
 } else if (heavy1hSells) {
 score -= 20;
 notes.push("Sell pressure");
 }
+
 if (vol1h >= 1000 || vol24h >= 2500) score += 8;
 
 score = Math.max(0, Math.min(100, score));
-const qualified = liqOk && mcap > 0 && mcap <= MAX_MCAP_USD && !heavy1hSells && chg5m <= 150 && score >= 62;
-const badge = !liqOk || heavy1hSells ? "CAUTION" : qualified ? "MATCH" : "WATCH";
+
+const qualified =
+hasActivity &&
+liqOk &&
+inCap &&
+!heavy1hSells &&
+chg5m <= 150 &&
+score >= 65;
+
+const badge =
+!liqOk || heavy1hSells
+? "CAUTION"
+: qualified
+? "MATCH"
+: "WATCH";
 
 return {
 tokenAddress,
@@ -154,8 +218,14 @@ liquidityUsd,
 priceChange: { m5: chg5m, h1: chg1h, h24: chg24h },
 volume: { h1: vol1h, h24: vol24h },
 summary: {
-liquidity: liqOk ? `$${Math.round(liquidityUsd).toLocaleString()} (${liqPct}%)` : `Low ($${Math.round(liquidityUsd).toLocaleString()})`,
-sellPressure: heavy1hSells ? `Heavy 1h sells (${r1}x)` : `Flow 5m ${r5}x · 1h ${r1}x · 24h ${r24}x`,
+liquidity: liqOk
+? `$${Math.round(liquidityUsd).toLocaleString()} (${liqPct}%)`
+: `Low ($${Math.round(liquidityUsd).toLocaleString()})`,
+sellPressure: !hasActivity
+? "No recent txns"
+: heavy1hSells
+? `Heavy 1h sells (${r1}x)`
+: `Flow 5m ${r5}x · 1h ${r1}x · 24h ${r24}x`,
 chart1h24h: notes.slice(0, 3).join(" · ") || "Active pair",
 },
 score,
@@ -168,7 +238,10 @@ export async function DELETE(req) {
 const { searchParams } = new URL(req.url);
 const addr = normAddr(searchParams.get("address"));
 if (!addr) {
-return NextResponse.json({ ok: false, error: "Missing address" }, { status: 400 });
+return NextResponse.json(
+{ ok: false, error: "Missing address" },
+{ status: 400 }
+);
 }
 const current = await loadCoins();
 const next = current.filter((c) => normAddr(c?.tokenAddress) !== addr);
@@ -186,7 +259,9 @@ if (k) map.set(k, c);
 
 const results = await Promise.all(
 DEX_QUERIES.map((q) =>
-fetchJson(`https://api.dexscreener.com/latest/dex/search?q=${encodeURIComponent(q)}`)
+fetchJson(
+`https://api.dexscreener.com/latest/dex/search?q=${encodeURIComponent(q)}`
+)
 )
 );
 
@@ -198,7 +273,10 @@ if (p?.chainId !== "elysium") continue;
 const addr = normAddr(p?.baseToken?.address);
 if (!addr) continue;
 const prev = bestPairs.get(addr);
-if (!prev || num(p?.liquidity?.usd, 0) > num(prev?.liquidity?.usd, 0)) {
+if (
+!prev ||
+num(p?.liquidity?.usd, 0) > num(prev?.liquidity?.usd, 0)
+) {
 bestPairs.set(addr, p);
 }
 }
