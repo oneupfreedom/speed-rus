@@ -42,7 +42,29 @@ const SOLANA_CAT_QUERIES = [
 "mew",
 ];
 
-const CAT_REGEX = /\b(cat|cats|kitty|kitties|kitten|meow|neko|feline|paw|paws|purr|tabby|tom|mew|popcat)\b/i;
+const GTA_NARRATIVE_QUERIES = [
+"gta",
+"grand theft",
+"vice",
+"heist",
+"robbery",
+"cartel",
+"mafia",
+"gangster",
+"outlaw",
+"hustle",
+"drift",
+"syndicate",
+"kingpin",
+"underworld",
+"bounty",
+];
+
+const CAT_REGEX =
+/\b(cat|cats|kitty|kitties|kitten|meow|neko|feline|paw|paws|purr|tabby|tom|mew|popcat)\b/i;
+
+const GTA_NARRATIVE_REGEX =
+/\b(gta|grand\s*theft|vice|heist|robbery|cartel|mafia|gangster|outlaw|hustle|drift|syndicate|kingpin|underworld|bounty|crime|six\s*star|6\s*star|star)\b/i;
 
 const ELYSIUM_QUOTES = new Set([
 "WHYPE",
@@ -61,20 +83,23 @@ const IDEAL_MIN_MCAP_USD = 25_000;
 const IDEAL_MAX_MCAP_USD = 100_000;
 const FALLBACK_MAX_MCAP_USD = 250_000;
 const MAX_LIQUIDITY_TO_MCAP = 2.5;
-const MIN_PAIR_AGE_MS = 15 * 60 * 1000; // 15m post-sniper shakeout
-const FRESH_LAUNCH_WINDOW_MS = 24 * 60 * 60 * 1000; // 24h fresh launch window
-const MAX_PREFERRED_AGE_MS = 5 * 24 * 60 * 60 * 1000; // 5d preferred age cap
+const MIN_PAIR_AGE_MS = 15 * 60 * 1000;
+const FRESH_LAUNCH_WINDOW_MS = 24 * 60 * 60 * 1000;
+const MAX_PREFERRED_AGE_MS = 5 * 24 * 60 * 60 * 1000;
 const memoryStore = new Map();
 
 function normalizeMode(raw) {
 const m = String(raw || "elysium").toLowerCase().trim();
 if (m === "solana") return "solana";
 if (m === "solana-cats" || m === "solanacats") return "solana-cats";
+if (m === "gta-narrative" || m === "gta" || m === "narrative") {
+return "gta-narrative";
+}
 return "elysium";
 }
 
 function storageKeyFor(mode) {
-return `scanner_watchlist_v5_${mode}`;
+return `scanner_watchlist_v6_${mode}`;
 }
 
 function num(v, fallback = 0) {
@@ -101,12 +126,18 @@ return isSolana ? normSolAddr(v) : normEvmAddr(v);
 function safeDexUrl(pair, chainId, pairAddress) {
 const rawUrl = typeof pair?.url === "string" ? pair.url.trim() : "";
 if (chainId === "solana") {
-if (/^https:\/\/dexscreener\.com\/solana\/[1-9A-HJ-NP-Za-km-z]{32,44}/i.test(rawUrl)) {
+if (
+/^https:\/\/dexscreener\.com\/solana\/[1-9A-HJ-NP-Za-km-z]{32,44}/i.test(
+rawUrl
+)
+) {
 return rawUrl;
 }
 return pairAddress ? `https://dexscreener.com/solana/${pairAddress}` : null;
 }
-if (/^https:\/\/dexscreener\.com\/elysium\/0x[a-fA-F0-9]{40}/i.test(rawUrl)) {
+if (
+/^https:\/\/dexscreener\.com\/elysium\/0x[a-fA-F0-9]{40}/i.test(rawUrl)
+) {
 return rawUrl;
 }
 return pairAddress ? `https://dexscreener.com/elysium/${pairAddress}` : null;
@@ -121,6 +152,21 @@ const hours = Math.floor(mins / 60);
 if (hours < 24) return `${hours}h`;
 const days = Math.floor(hours / 24);
 return `${days}d`;
+}
+
+function detectNarrativeTag(label, isTightCoil, alreadyExploded, sniperDump) {
+const match = label.match(GTA_NARRATIVE_REGEX);
+const angle = alreadyExploded
+? "Post-Spike Caution"
+: sniperDump
+? "Post-Dump / Fade"
+: isTightCoil
+? "Early Coil"
+: "Active Hook";
+if (match && match[0]) {
+return `GTA / ${match[0].toUpperCase()} · ${angle}`;
+}
+return `GTA / Crime-Street · ${angle}`;
 }
 
 async function fetchJson(url, ms = 3200) {
@@ -224,11 +270,17 @@ if (/(bundle|bundled|same block|snipe|sniper|launch manip)/i.test(text)) {
 hasBundleRisk = true;
 if (name) flagLabels.push(name);
 }
-if (/(insider|cluster|linked|related wallet|network|creator|dev)/i.test(text)) {
+if (
+/(insider|cluster|linked|related wallet|network|creator|dev)/i.test(text)
+) {
 hasClusterRisk = true;
 if (name) flagLabels.push(name);
 }
-if (/(mint authority|freeze authority|mutable|unlocked|removable liq)/i.test(text)) {
+if (
+/(mint authority|freeze authority|mutable|unlocked|removable liq)/i.test(
+text
+)
+) {
 hasAuthorityRisk = true;
 if (name) flagLabels.push(name);
 }
@@ -238,7 +290,9 @@ if (name) flagLabels.push(name);
 }
 }
 
-const nonLpHolders = topHolders.filter((h) => !h?.isLiquidityPool && !h?.insider);
+const nonLpHolders = topHolders.filter(
+(h) => !h?.isLiquidityPool && !h?.insider
+);
 const top10Pct =
 nonLpHolders.length > 0
 ? Number(
@@ -277,7 +331,11 @@ flags: Array.from(new Set(flagLabels)).slice(0, 3),
 }
 
 function evaluatePair(pair, mode, rugSafety = null) {
-const isSolana = mode !== "elysium";
+const pairChain = String(pair?.chainId || "").toLowerCase();
+const isSolana =
+mode === "solana" ||
+mode === "solana-cats" ||
+(mode === "gta-narrative" && pairChain === "solana");
 const chainId = isSolana ? "solana" : "elysium";
 const tokenAddress = normAddrByChain(pair?.baseToken?.address, isSolana);
 const pairAddress = normAddrByChain(pair?.pairAddress, isSolana);
@@ -308,7 +366,6 @@ const totalTxns = recentTxns + b24 + s24;
 const hasActivity = totalTxns >= 15 || vol1h >= 250 || vol24h >= 1000;
 const hasRecentFlow = recentTxns > 0 || vol1h >= 250;
 
-// Heuristic multi-wallet wash/bundle pattern check (for both chains)
 const avg1hTradeUsd = b1 + s1 > 0 ? vol1h / (b1 + s1) : 0;
 const suspiciousSplitBurst =
 isSolana &&
@@ -464,6 +521,15 @@ score -= 24;
 notes.push("Sell pressure");
 }
 
+const narrativeTag =
+mode === "gta-narrative"
+? detectNarrativeTag(`${symbol} ${name}`, isTightCoil, alreadyExploded, sniperDump)
+: null;
+
+if (mode === "gta-narrative" && isTightCoil && !alreadyExploded && !sniperDump) {
+score += 6;
+}
+
 score = Math.max(0, Math.min(100, score));
 
 const qualified =
@@ -552,6 +618,7 @@ name,
 quoteSymbol,
 ageLabel,
 isFreshLaunch,
+narrativeTag,
 dexUrl,
 rugCheckUrl: isSolana
 ? `https://rugcheck.xyz/tokens/${tokenAddress}`
@@ -596,8 +663,8 @@ buyAlert,
 export async function DELETE(req) {
 const { searchParams } = new URL(req.url);
 const mode = normalizeMode(searchParams.get("mode"));
-const isSolana = mode !== "elysium";
-const addr = normAddrByChain(searchParams.get("address"), isSolana);
+const addr = normAddrByChain(searchParams.get("address"), true) ||
+normAddrByChain(searchParams.get("address"), false);
 if (!addr) {
 return NextResponse.json(
 { ok: false, error: "Missing address" },
@@ -606,7 +673,9 @@ return NextResponse.json(
 }
 const current = await loadCoins(mode);
 const next = current.filter(
-(c) => normAddrByChain(c?.tokenAddress, isSolana) !== addr
+(c) =>
+normAddrByChain(c?.tokenAddress, true) !== addr &&
+normAddrByChain(c?.tokenAddress, false) !== addr
 );
 await saveCoins(mode, next);
 return NextResponse.json({ ok: true, mode, coins: next });
@@ -615,18 +684,23 @@ return NextResponse.json({ ok: true, mode, coins: next });
 export async function GET(req) {
 const { searchParams } = new URL(req.url);
 const mode = normalizeMode(searchParams.get("mode"));
-const isSolana = mode !== "elysium";
-const targetChainId = isSolana ? "solana" : "elysium";
+const isSolanaOnly = mode === "solana" || mode === "solana-cats";
+const isMultiChainNarrative = mode === "gta-narrative";
+const targetChainId = isSolanaOnly ? "solana" : "elysium";
 
 const saved = await loadCoins(mode);
 const savedMap = new Map();
 for (const c of saved) {
-const k = normAddrByChain(c?.tokenAddress, isSolana);
+const k =
+normAddrByChain(c?.tokenAddress, true) ||
+normAddrByChain(c?.tokenAddress, false);
 if (k) savedMap.set(k, c);
 }
 
 const queries =
-mode === "solana-cats"
+mode === "gta-narrative"
+? GTA_NARRATIVE_QUERIES
+: mode === "solana-cats"
 ? SOLANA_CAT_QUERIES
 : mode === "solana"
 ? SOLANA_QUERIES
@@ -644,44 +718,48 @@ const bestPairs = new Map();
 for (const data of results) {
 if (!Array.isArray(data?.pairs)) continue;
 for (const p of data.pairs) {
-if (p?.chainId !== targetChainId) continue;
-const addr = normAddrByChain(p?.baseToken?.address, isSolana);
-const pairAddr = normAddrByChain(p?.pairAddress, isSolana);
+const pChain = String(p?.chainId || "").toLowerCase();
+if (isMultiChainNarrative) {
+if (pChain !== "solana" && pChain !== "elysium") continue;
+} else if (pChain !== targetChainId) {
+continue;
+}
+
+const pairIsSol = pChain === "solana";
+const addr = normAddrByChain(p?.baseToken?.address, pairIsSol);
+const pairAddr = normAddrByChain(p?.pairAddress, pairIsSol);
 const liq = num(p?.liquidity?.usd, 0);
 if (!addr || !pairAddr || liq <= 0) continue;
 
-if (mode === "solana-cats") {
 const label = `${p?.baseToken?.symbol || ""} ${p?.baseToken?.name || ""}`;
-if (!CAT_REGEX.test(label)) continue;
-}
+if (mode === "solana-cats" && !CAT_REGEX.test(label)) continue;
+if (mode === "gta-narrative" && !GTA_NARRATIVE_REGEX.test(label)) continue;
 
-const prev = bestPairs.get(addr);
+const dedupeKey = `${pChain}:${addr}`;
+const prev = bestPairs.get(dedupeKey);
 if (!prev || liq > num(prev?.liquidity?.usd, 0)) {
-bestPairs.set(addr, p);
+bestPairs.set(dedupeKey, p);
 }
 }
 }
 
 const candidatePairs = Array.from(bestPairs.values())
 .sort((a, b) => num(b?.liquidity?.usd, 0) - num(a?.liquidity?.usd, 0))
-.slice(0, isSolana ? 14 : 30);
+.slice(0, isSolanaOnly ? 14 : isMultiChainNarrative ? 16 : 30);
 
-let evaluated = [];
-
-if (isSolana) {
-const checked = await Promise.all(
+const evaluated = await Promise.all(
 candidatePairs.map(async (p) => {
+const pairIsSol = String(p?.chainId || "").toLowerCase() === "solana";
+if (pairIsSol) {
 const mint = normSolAddr(p?.baseToken?.address);
 const rugSafety = await fetchRugCheckSafety(mint);
 return evaluatePair(p, mode, rugSafety);
+}
+return evaluatePair(p, mode, null);
 })
 );
-evaluated = checked;
-} else {
-evaluated = candidatePairs.map((p) => evaluatePair(p, mode, null));
-}
 
-evaluated = evaluated
+const filtered = evaluated
 .filter(
 (c) =>
 c.tokenAddress &&
@@ -692,7 +770,7 @@ c.liquidityUsd > 0
 )
 .sort((a, b) => b.score - a.score);
 
-const freshIdealCoils = evaluated.filter(
+const freshIdealCoils = filtered.filter(
 (c) =>
 c.badge !== "CAUTION" &&
 c.isFreshLaunch &&
@@ -700,7 +778,7 @@ c.mcap >= IDEAL_MIN_MCAP_USD &&
 c.mcap <= IDEAL_MAX_MCAP_USD
 );
 
-const otherIdealCoils = evaluated.filter(
+const otherIdealCoils = filtered.filter(
 (c) =>
 c.badge !== "CAUTION" &&
 !c.isFreshLaunch &&
@@ -708,7 +786,7 @@ c.mcap >= IDEAL_MIN_MCAP_USD &&
 c.mcap <= IDEAL_MAX_MCAP_USD
 );
 
-const extendedMicroCoils = evaluated.filter(
+const extendedMicroCoils = filtered.filter(
 (c) =>
 c.badge !== "CAUTION" &&
 c.mcap > IDEAL_MAX_MCAP_USD &&
@@ -717,8 +795,10 @@ c.mcap <= FALLBACK_MAX_MCAP_USD
 
 const refreshedSaved = [];
 for (const [addr] of savedMap.entries()) {
-const fresh = evaluated.find(
-(c) => normAddrByChain(c.tokenAddress, isSolana) === addr
+const fresh = filtered.find(
+(c) =>
+normAddrByChain(c.tokenAddress, true) === addr ||
+normAddrByChain(c.tokenAddress, false) === addr
 );
 if (fresh && fresh.badge !== "CAUTION" && fresh.dexUrl) {
 refreshedSaved.push(fresh);
@@ -736,7 +816,9 @@ const dedupedTop3 = [];
 const seen = new Set();
 
 for (const item of pool) {
-const addr = normAddrByChain(item.tokenAddress, isSolana);
+const addr =
+normAddrByChain(item.tokenAddress, true) ||
+normAddrByChain(item.tokenAddress, false);
 if (!addr || seen.has(addr)) continue;
 seen.add(addr);
 dedupedTop3.push(item);
@@ -744,8 +826,10 @@ if (dedupedTop3.length === TOP_COIL_LIMIT) break;
 }
 
 if (dedupedTop3.length < TOP_COIL_LIMIT) {
-for (const item of evaluated) {
-const addr = normAddrByChain(item.tokenAddress, isSolana);
+for (const item of filtered) {
+const addr =
+normAddrByChain(item.tokenAddress, true) ||
+normAddrByChain(item.tokenAddress, false);
 if (!addr || seen.has(addr) || item.badge === "CAUTION") continue;
 seen.add(addr);
 dedupedTop3.push(item);
@@ -759,7 +843,7 @@ await saveCoins(mode, finalList);
 return NextResponse.json({
 ok: true,
 mode,
-discovered: evaluated.length,
+discovered: filtered.length,
 matches: finalList.filter((c) => c.qualified).length,
 coins: finalList,
 });
