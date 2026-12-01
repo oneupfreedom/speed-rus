@@ -3,7 +3,7 @@
 
 import React, { useCallback, useEffect, useState } from "react";
 
-type ScannerMode = "elysium" | "solana" | "solana-cats";
+type ScannerMode = "elysium" | "solana" | "solana-cats" | "gta-narrative";
 
 interface BuyAlert {
 level: "STRONG_BUY" | "PROBE_BUY" | "MONITOR" | "AVOID" | string;
@@ -43,6 +43,7 @@ symbol?: string;
 name?: string;
 quoteSymbol?: string;
 ageLabel?: string;
+narrativeTag?: string | null;
 dexUrl?: string;
 rugCheckUrl?: string | null;
 bubblemapsUrl?: string | null;
@@ -197,6 +198,18 @@ mode === "solana-cats"
 >
 Solana Cat Coins
 </button>
+
+<button
+type="button"
+onClick={() => handleModeChange("gta-narrative")}
+className={`rounded-xl px-4 py-2 text-xs font-bold transition ${
+mode === "gta-narrative"
+? "bg-amber-400 text-slate-950 shadow"
+: "bg-slate-900 text-slate-300 border border-white/10 hover:bg-slate-800"
+}`}
+>
+GTA / Crime Narrative
+</button>
 </div>
 
 {/* Cards Grid */}
@@ -214,7 +227,7 @@ const alertLevel = coin.buyAlert?.level || "MONITOR";
 
 return (
 <div
-key={coin.tokenAddress}
+key={`${coin.chainId || "chain"}-${coin.tokenAddress}`}
 className="flex flex-col justify-between rounded-2xl border border-cyan-400/20 bg-gradient-to-br from-slate-900 via-slate-900 to-indigo-950/70 p-5 shadow-lg"
 >
 <div>
@@ -224,9 +237,16 @@ className="flex flex-col justify-between rounded-2xl border border-cyan-400/20 b
 <div className="text-lg font-extrabold tracking-wide text-cyan-300">
 {coin.symbol || "TOKEN"}{" "}
 <span className="text-sm font-semibold text-slate-400">
-/ {coin.quoteSymbol || (mode === "elysium" ? "WHYPE" : "SOL")}
+/{" "}
+{coin.quoteSymbol ||
+(coin.chainId === "solana" ? "SOL" : "WHYPE")}
 </span>
 </div>
+{coin.narrativeTag && (
+<div className="mt-1 inline-block rounded bg-amber-400/15 px-2 py-0.5 text-[10px] font-bold text-amber-300 border border-amber-400/30">
+{coin.narrativeTag}
+</div>
+)}
 </div>
 
 <span
@@ -242,7 +262,7 @@ badge === "MATCH"
 </span>
 </div>
 
-{/* MCap, Liq, Age */}
+{/* MCap, Liq, Chain & Age */}
 <div className="mt-3 flex flex-wrap items-center gap-2 text-xs text-slate-200">
 <span>
 MCap: <strong>{fmtMoney(coin.mcap)}</strong>
@@ -251,6 +271,11 @@ MCap: <strong>{fmtMoney(coin.mcap)}</strong>
 <span>
 Liq: <strong>{fmtMoney(coin.liquidityUsd)}</strong>
 </span>
+{coin.chainId && (
+<span className="rounded bg-indigo-500/20 px-2 py-0.5 text-[10px] font-bold uppercase text-indigo-200">
+{coin.chainId}
+</span>
+)}
 {coin.ageLabel && (
 <span className="rounded bg-white/10 px-2 py-0.5 text-[11px] font-semibold text-cyan-200">
 Age: {coin.ageLabel}
@@ -286,7 +311,8 @@ coin.safety.multiWalletSafe
 : "bg-amber-500/20 text-amber-300 border border-amber-400/30"
 }`}
 >
-Multi-Wallet: {coin.safety.multiWalletSafe ? "SAFE" : "CHECK"}
+Multi-Wallet:{" "}
+{coin.safety.multiWalletSafe ? "SAFE" : "CHECK"}
 </span>
 </div>
 )}
