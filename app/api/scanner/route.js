@@ -3,28 +3,14 @@ import { NextResponse } from "next/server";
 
 export const dynamic = "force-dynamic";
 
-const RPC_URL = "https://rpc.elysium.kinetiq.xyz";
-const POOL_MANAGER = "0xe2e105d3f7209a9da11f83ccf3e7398a753823f1";
-
-// keccak256("Initialize(bytes32,address,address,uint24,int24,address,uint160,int24)")
-const INITIALIZE_TOPIC =
-"0xdd466e674ea557f56295e2d0218a125ea4b4f0f6f3307b95f85e6110838d6438";
-
-const ZERO_ADDRESS = "0x0000000000000000000000000000000000000000";
-
-const CONFIG = {
-LOOKBACK_BLOCKS: 1500,
-BLOCK_CHUNK_SIZE: 500,
-MIN_LIQUIDITY_USD: 3500,
-MIN_MCAP_USD: 5000,
-MAX_MCAP_USD: 250_000,
-MAX_WATCHLIST_COINS: 200,
-};
-
+const DEX_QUERIES = ["elysium", "montra", "hype", "knto"];
+const MIN_LIQUIDITY_USD = 3500;
+const MIN_MCAP_USD = 5000;
+const MAX_MCAP_USD = 250_000;
 const STORAGE_KEY = "elysium_montra_auto_watchlist_v2";
 const memoryStore = new Map();
 
-function toNum(v, fallback = 0) {
+function num(v, fallback = 0) {
 const n = Number(v);
 return Number.isFinite(n) ? n : fallback;
 }
@@ -35,101 +21,213 @@ const m = v.trim().match(/0x[a-fA-F0-9]{40}/);
 return m ? m[0].toLowerCase() : "";
 }
 
-async function fetchTimeout(url, opts = {}, ms = 3500) {
+async function fetchJson(url, ms = 3200) {
 const ctrl = new AbortController();
 const id = setTimeout(() => ctrl.abort(), ms);
 try {
-return await fetch(url, { ...opts, cache: "no-store", signal: ctrl.signal });
+const res = await fetch(url, { cache: "no-store", signal: ctrl.signal });
+return res.ok ? await res.json() : null;
+} catch {
+return null;
 } finally {
 clearTimeout(id);
 }
 }
 
-async function loadList() {
+async function loadCoins() {
 const kvUrl = process.env.KV_REST_API_URL || process.env.UPSTASH_REDIS_REST_URL;
 const kvToken = process.env.KV_REST_API_TOKEN || process.env.UPSTASH_REDIS_REST_TOKEN;
 if (kvUrl && kvToken) {
 try {
-const res = await fetchTimeout(
-`${kvUrl}/get/${encodeURIComponent(STORAGE_KEY)}`,
-{ headers: { Authorization: `Bearer ${kvToken}` } },
-2500
-);
+const res = await fetch(`${kvUrl}/get/${encodeURIComponent(STORAGE_KEY)}`, {
+headers: { Authorization: `Bearer ${kvToken}` },
+cache: "no-store",
+});
 if (res.ok) {
 const d = await res.json();
 if (typeof d?.result === "string") return JSON.parse(d.result);
 if (Array.isArray(d?.result)) return d.result;
 }
-} catch {
-// fallback to memory store
-}
+} catch {}
 }
 return memoryStore.get(STORAGE_KEY) || [];
 }
 
-async function saveList(items) {
-const clean = Array.isArray(items) ? items.slice(0, CONFIG.MAX_WATCHLIST_COINS) : [];
+async function saveCoins(list) {
+const clean = Array.isArray(list) ? list.slice(0, 150) : [];
 memoryStore.set(STORAGE_KEY, clean);
 const kvUrl = process.env.KV_REST_API_URL || process.env.UPSTASH_REDIS_REST_URL;
 const kvToken = process.env.KV_REST_API_TOKEN || process.env.UPSTASH_REDIS_REST_TOKEN;
 if (kvUrl && kvToken) {
 try {
-await fetchTimeout(
-`${kvUrl}/set/${encodeURIComponent(STORAGE_KEY)}`,
-{
+await fetch(`${kvUrl}/set/${encodeURIComponent(STORAGE_KEY)}`, {
 method: "POST",
 headers: {
 Authorization: `Bearer ${kvToken}`,
 "Content-Type": "application/json",
 },
 body: JSON.stringify(JSON.stringify(clean)),
-},
-2500
-);
-} catch {
-// fallback to memory store
-}
+});
+} catch {}
 }
 }
 
-function scoreAndEvaluatePair(pair) {
+function evaluatePair(pair) {
 const tokenAddress = normAddr(pair?.baseToken?.address);
 const pairAddress = pair?.pairAddress || null;
 const symbol = pair?.baseToken?.symbol || "TOKEN";
-const name = pair?.baseToken?.name || symbol;
 const quoteSymbol = pair?.quoteToken?.symbol || "";
+const mcap = num(pair?.marketCap ?? pair?.fdv, 0);
+const liquidityUsd = num(pair?.liquidity?.usd, 0);
+const chg5m = num(pair?.priceChange?.m5, 0);
+const chg1h = num(pair?.priceChange?.h1, 0);
+const chg24h = num(pair?.priceChange?.h24, 0);
+const vol1h = num(pair?.volume?.h1, 0);
+const vol24h = num(pair?.volume?.h24, 0);
 
-const mcap = toNum(pair?.marketCap ?? pair?.fdv, 0);
-const liquidityUsd = toNum(pair?.liquidity?.usd, 0);
-const vol1h = toNum(pair?.volume?.h1, 0);
-const vol24h = toNum(pair?.volume?.h24, 0);
+const b5 = num(pair?.txns?.m5?.buys, 0);
+const s5 = num(pair?.txns?.m5?.sells, 0);
+const b1 = num(pair?.txns?.h1?.buys, 0);
+const s1 = num(pair?.txns?.h1?.sells, 0);
+const b24 = num(pair?.txns?.h24?.buys, 0);
+const s24 = num(pair?.txns?.h24?.sells, 0);
 
-const chg5m = toNum(pair?.priceChange?.m5, 0);
-const chg1h = toNum(pair?.priceChange?.h1, 0);
-const chg24h = toNum(pair?.priceChange?.h24, 0);
+const r5 = Number((b5 / Math.max(s5, 1)).toFixed(2));
+const r1 = Number((b1 / Math.max(s1, 1)).toFixed(2));
+const r24 = Number((b24 / Math.max(s24, 1)).toFixed(2));
+const liqPct = mcap > 0 ? Number(((liquidityUsd / mcap) * 100).toFixed(1)) : 0;
 
-const buys5m = toNum(pair?.txns?.m5?.buys, 0);
-const sells5m = toNum(pair?.txns?.m5?.sells, 0);
-const buys1h = toNum(pair?.txns?.h1?.buys, 0);
-const sells1h = toNum(pair?.txns?.h1?.sells, 0);
-const buys24h = toNum(pair?.txns?.h24?.buys, 0);
-const sells24h = toNum(pair?.txns?.h24?.sells, 0);
-
-const ratio5m = Number((buys5m / Math.max(sells5m, 1)).toFixed(2));
-const ratio1h = Number((buys1h / Math.max(sells1h, 1)).toFixed(2));
-const ratio24h = Number((buys24h / Math.max(sells24h, 1)).toFixed(2));
-const liqRatioPct =
-mcap > 0 ? Number(((liquidityUsd / mcap) * 100).toFixed(1)) : 0;
-
-const liquidityOk = liquidityUsd >= CONFIG.MIN_LIQUIDITY_USD;
-const inCapWindow = mcap >= CONFIG.MIN_MCAP_USD && mcap <= CONFIG.MAX_MCAP_USD;
-const heavySells1h = sells1h > buys1h && ratio1h < 1.0;
-const heavySells5m = sells5m > buys5m && ratio5m < 0.85;
+const liqOk = liquidityUsd >= MIN_LIQUIDITY_USD;
+const inCap = mcap >= MIN_MCAP_USD && mcap <= MAX_MCAP_USD;
+const heavy1hSells = s1 > b1 && r1 < 1.0;
 
 let score = 50;
-const reasons = [];
-
-if (inCapWindow) {
+const notes = [];
+if (inCap) {
 score += 15;
-reasons.push("Micro-cap range");
+notes.push("Micro-cap");
+}
+if (liqOk) {
+score += 12;
+notes.push(`Liq $${Math.round(liquidityUsd).toLocaleString()}`);
+} else {
+score -= 20;
+notes.push("Low liq");
+}
+if (chg1h >= -20 && chg1h <= 95 && chg5m >= -15 && chg5m <= 60) {
+score += 18;
+notes.push("1h/5m coil");
+} else if (chg1h < -35 && chg5m < 0) {
+score -= 22;
+notes.push("1h slide");
+}
+if (chg24h > 0 && chg24h <= 250) {
+score += 10;
+notes.push("Healthy 24h");
+} else if (chg24h > 400) {
+score -= 15;
+notes.push("Extended 24h");
+}
+if (!heavy1hSells && r1 >= 1.0) {
+score += 12;
+notes.push("Buy flow");
+} else if (heavy1hSells) {
+score -= 20;
+notes.push("Sell pressure");
+}
+if (vol1h >= 1000 || vol24h >= 2500) score += 8;
+
+score = Math.max(0, Math.min(100, score));
+const qualified = liqOk && mcap > 0 && mcap <= MAX_MCAP_USD && !heavy1hSells && chg5m <= 150 && score >= 62;
+const badge = !liqOk || heavy1hSells ? "CAUTION" : qualified ? "MATCH" : "WATCH";
+
+return {
+tokenAddress,
+pairAddress,
+symbol,
+quoteSymbol,
+dexUrl: pairAddress
+? `https://dexscreener.com/elysium/${pairAddress}`
+: `https://dexscreener.com/elysium/${tokenAddress}`,
+mcap,
+liquidityUsd,
+priceChange: { m5: chg5m, h1: chg1h, h24: chg24h },
+volume: { h1: vol1h, h24: vol24h },
+summary: {
+liquidity: liqOk ? `$${Math.round(liquidityUsd).toLocaleString()} (${liqPct}%)` : `Low ($${Math.round(liquidityUsd).toLocaleString()})`,
+sellPressure: heavy1hSells ? `Heavy 1h sells (${r1}x)` : `Flow 5m ${r5}x · 1h ${r1}x · 24h ${r24}x`,
+chart1h24h: notes.slice(0, 3).join(" · ") || "Active pair",
+},
+score,
+badge,
+qualified,
+};
+}
+
+export async function DELETE(req) {
+const { searchParams } = new URL(req.url);
+const addr = normAddr(searchParams.get("address"));
+if (!addr) {
+return NextResponse.json({ ok: false, error: "Missing address" }, { status: 400 });
+}
+const current = await loadCoins();
+const next = current.filter((c) => normAddr(c?.tokenAddress) !== addr);
+await saveCoins(next);
+return NextResponse.json({ ok: true, coins: next });
+}
+
+export async function GET() {
+const saved = await loadCoins();
+const map = new Map();
+for (const c of saved) {
+const k = normAddr(c?.tokenAddress);
+if (k) map.set(k, c);
+}
+
+const results = await Promise.all(
+DEX_QUERIES.map((q) =>
+fetchJson(`https://api.dexscreener.com/latest/dex/search?q=${encodeURIComponent(q)}`)
+)
+);
+
+const bestPairs = new Map();
+for (const data of results) {
+if (!Array.isArray(data?.pairs)) continue;
+for (const p of data.pairs) {
+if (p?.chainId !== "elysium") continue;
+const addr = normAddr(p?.baseToken?.address);
+if (!addr) continue;
+const prev = bestPairs.get(addr);
+if (!prev || num(p?.liquidity?.usd, 0) > num(prev?.liquidity?.usd, 0)) {
+bestPairs.set(addr, p);
+}
+}
+}
+
+for (const [k, prev] of map.entries()) {
+const fresh = bestPairs.get(k);
+if (fresh) map.set(k, evaluatePair(fresh));
+else map.set(k, prev);
+}
+
+const evaluated = Array.from(bestPairs.values())
+.map(evaluatePair)
+.filter((c) => c.tokenAddress && c.mcap > 0)
+.sort((a, b) => b.score - a.score);
+
+const matches = evaluated.filter((c) => c.qualified).slice(0, 8);
+const picks = matches.length > 0 ? matches : evaluated.slice(0, 6);
+for (const pick of picks) {
+map.set(normAddr(pick.tokenAddress), pick);
+}
+
+const finalList = Array.from(map.values()).sort((a, b) => b.score - a.score);
+await saveCoins(finalList);
+
+return NextResponse.json({
+ok: true,
+discovered: evaluated.length,
+matches: matches.length,
+coins: finalList,
+});
 }
