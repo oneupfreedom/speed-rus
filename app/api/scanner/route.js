@@ -113,8 +113,10 @@ const s1 = num(pair?.txns?.h1?.sells, 0);
 const b24 = num(pair?.txns?.h24?.buys, 0);
 const s24 = num(pair?.txns?.h24?.sells, 0);
 
-const totalTxns = b5 + s5 + b1 + s1 + b24 + s24;
+const recentTxns = b5 + s5 + b1 + s1;
+const totalTxns = recentTxns + b24 + s24;
 const hasActivity = totalTxns > 0 || vol1h >= 250 || vol24h >= 1000;
+const hasRecentFlow = recentTxns > 0 || vol1h >= 250;
 
 const r5 = Number((b5 / Math.max(s5, 1)).toFixed(2));
 const r1 = Number((b1 / Math.max(s1, 1)).toFixed(2));
@@ -126,19 +128,19 @@ const liqOk = liquidityUsd >= MIN_LIQUIDITY_USD;
 const inCap = mcap >= MIN_MCAP_USD && mcap <= MAX_MCAP_USD;
 const heavy1hSells = s1 > b1 && r1 < 1.0;
 
-let score = 45;
+let score = 40;
 const notes = [];
 
 if (!hasActivity) {
-score -= 25;
+score -= 20;
 notes.push("Quiet / 0 txns");
 } else {
-score += 10;
+score += 8;
 notes.push(`${totalTxns} txns`);
 }
 
 if (inCap) {
-score += 15;
+score += 12;
 notes.push("Micro-cap");
 } else if (mcap > 0 && mcap < MIN_MCAP_USD) {
 score -= 10;
@@ -146,27 +148,32 @@ notes.push("Tiny cap");
 }
 
 if (liqOk) {
-score += 12;
+score += 10;
 notes.push(`Liq $${Math.round(liquidityUsd).toLocaleString()}`);
 } else {
 score -= 20;
 notes.push("Low liq");
 }
 
+if (!hasRecentFlow && hasActivity) {
+score -= 14;
+notes.push("Flat 5m/1h");
+}
+
 if (
-hasActivity &&
-chg1h >= -20 &&
+hasRecentFlow &&
+chg1h >= -15 &&
 chg1h <= 95 &&
 chg5m >= -15 &&
 chg5m <= 60
 ) {
-score += 15;
+score += 14;
 notes.push("1h/5m coil");
-} else if (chg1h < -35 && chg5m < 0) {
-score -= 22;
-notes.push("1h slide");
+} else if (chg1h < -10 || chg24h < -15) {
+score -= 14;
+notes.push("Pullback");
 } else if (chg5m > 150) {
-score -= 15;
+score -= 16;
 notes.push("5m spike");
 }
 
@@ -178,28 +185,30 @@ score -= 15;
 notes.push("Extended 24h");
 }
 
-if (hasActivity && !heavy1hSells && (r1 >= 1.0 || r24 >= 1.0)) {
-score += 12;
+if (hasActivity && !heavy1hSells && (r1 >= 1.0 || r24 >= 1.1)) {
+score += 10;
 notes.push("Buy flow");
 } else if (heavy1hSells) {
-score -= 20;
+score -= 22;
 notes.push("Sell pressure");
 }
 
-if (vol1h >= 1000 || vol24h >= 2500) score += 8;
+if (vol1h >= 1000 || vol24h >= 2500) score += 6;
 
 score = Math.max(0, Math.min(100, score));
 
 const qualified =
 hasActivity &&
+hasRecentFlow &&
 liqOk &&
 inCap &&
 !heavy1hSells &&
+chg1h >= -15 &&
 chg5m <= 150 &&
-score >= 65;
+score >= 75;
 
 const badge =
-!liqOk || heavy1hSells
+!liqOk || heavy1hSells || score < 55
 ? "CAUTION"
 : qualified
 ? "MATCH"
