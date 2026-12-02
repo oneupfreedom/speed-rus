@@ -99,7 +99,7 @@ return "elysium";
 }
 
 function storageKeyFor(mode) {
-return `scanner_watchlist_v6_${mode}`;
+return `scanner_watchlist_v7_${mode}`;
 }
 
 function num(v, fallback = 0) {
@@ -388,6 +388,17 @@ const r24 = Number((b24 / Math.max(s24, 1)).toFixed(2));
 const liqRatio = mcap > 0 ? liquidityUsd / mcap : 0;
 const liqPct = Number((liqRatio * 100).toFixed(1));
 
+// Volume build & acceleration signals:
+// Compare 5m volume annualized to 1h volume, and 1h volume to 24h average hourly volume.
+const projected1hFrom5m = vol5m * 12;
+const avgHourlyFrom24h = vol24h / 24;
+const volAccelRatio =
+vol1h > 0 ? Number((projected1hFrom5m / vol1h).toFixed(2)) : 0;
+const vol1hVs24hRatio =
+avgHourlyFrom24h > 0 ? Number((vol1h / avgHourlyFrom24h).toFixed(2)) : 0;
+const volTurnover1h =
+mcap > 0 ? Number(((vol1h / mcap) * 100).toFixed(1)) : 0;
+
 const trustedQuotes = isSolana ? SOLANA_QUOTES : ELYSIUM_QUOTES;
 const minLiqReq = isSolana ? 9500 : 4500;
 const deepLiqReq = isSolana ? 20_000 : 15_000;
@@ -413,6 +424,38 @@ chg5m < -20 ||
 liqRatio > MAX_LIQUIDITY_TO_MCAP;
 const alreadyExploded = chg5m > 120 || chg1h > 120 || chg24h > 300;
 
+const isTightCoil =
+hasRecentFlow &&
+!sniperDump &&
+!alreadyExploded &&
+Math.abs(chg5m) <= 18 &&
+chg1h >= -12 &&
+chg1h <= 55;
+
+// Classify whether volume is actively building and ready:
+const hasBuySkew = r5 >= 1.05 && r1 >= 1.0 && b5 >= s5;
+const volumeSurging =
+vol5m >= 150 &&
+volAccelRatio >= 1.35 &&
+hasBuySkew &&
+!sniperDump &&
+!alreadyExploded;
+const volumeBuilding =
+!volumeSurging &&
+((vol5m >= 75 && volAccelRatio >= 1.05 && r1 >= 1.0) ||
+(vol1h >= 500 && vol1hVs24hRatio >= 1.2 && r1 >= 1.05)) &&
+!sniperDump;
+
+const volumeStatus = alreadyExploded
+? "SPIKED"
+: sniperDump
+? "FADING"
+: volumeSurging
+? "BUILDING · READY"
+: volumeBuilding
+? "WARMING UP"
+: "FLAT VOL";
+
 const bundleSafe = isSolana
 ? Boolean(rugSafety?.bundleSafe ?? true) && !sniperDump
 : !sniperDump;
@@ -426,7 +469,7 @@ const authoritySafe = isSolana
 ? Boolean(rugSafety?.authoritySafe ?? true)
 : validContract && trustedQuote;
 
-let score = 32;
+let score = 28;
 const notes = [];
 
 if (!validContract || !trustedQuote) {
@@ -469,7 +512,7 @@ notes.push(`Post-sniper (${ageLabel})`);
 }
 
 if (inIdeal10xZone) {
-score += 18;
+score += 16;
 notes.push("10x zone ($25K-$100K)");
 } else if (inExtendedMicroZone) {
 score -= 10;
@@ -483,7 +526,7 @@ notes.push("Out of range");
 }
 
 if (liqOk) {
-score += deepLiq ? 15 : 10;
+score += deepLiq ? 14 : 9;
 notes.push(
 deepLiq
 ? `Deep liq $${Math.round(liquidityUsd).toLocaleString()}`
@@ -494,27 +537,28 @@ score -= 28;
 notes.push("Weak/thin liq");
 }
 
-const isTightCoil =
-hasRecentFlow &&
-!sniperDump &&
-!alreadyExploded &&
-Math.abs(chg5m) <= 18 &&
-chg1h >= -12 &&
-chg1h <= 55;
-
 if (isTightCoil) {
-score += 16;
+score += 14;
 notes.push("Tight coil");
 } else if (alreadyExploded) {
 score -= 22;
 notes.push("Already pumped");
-} else if (!hasRecentFlow && hasActivity) {
-score -= 14;
-notes.push("Flat 5m/1h");
 }
 
-if (!heavy1hSells && (r1 >= 1.0 || r24 >= 1.1)) {
+// Volume build scoring — prioritizes coins where 5m/1h volume is actually picking up with buys:
+if (volumeSurging) {
+score += 18;
+notes.push(`Vol building (${volAccelRatio}x pace)`);
+} else if (volumeBuilding) {
 score += 10;
+notes.push(`Vol warming (${volAccelRatio}x pace)`);
+} else {
+score -= 14;
+notes.push("Flat/slow volume");
+}
+
+if (!heavy1hSells && (r1 >= 1.05 || r24 >= 1.15)) {
+score += 8;
 notes.push("Buy flow");
 } else if (heavy1hSells) {
 score -= 24;
@@ -542,6 +586,7 @@ authoritySafe &&
 !sniperDump &&
 !heavy1hSells &&
 !alreadyExploded &&
+(volumeSurging || volumeBuilding) &&
 liqOk &&
 inIdeal10xZone &&
 hasActivity &&
@@ -564,6 +609,7 @@ score < 52
 
 const strongBuySetup =
 qualified &&
+volumeSurging &&
 isFreshLaunch &&
 deepLiq &&
 isTightCoil &&
@@ -575,21 +621,23 @@ const buyAlert = strongBuySetup
 level: "STRONG_BUY",
 label: `ALERT · STRONG SETUP (${score}/100)`,
 action:
-"Fresh post-sniper coil + clean bundle/cluster checks + deep liq. Verify live chart & holders before entry.",
+"Volume building + tight post-sniper coil + clean bundle/cluster checks. Verify live chart before entry.",
 }
 : qualified
 ? {
 level: "PROBE_BUY",
-label: `ALERT · PROBE ZONE (${score}/100)`,
+label: `ALERT · VOLUME BUILDING (${score}/100)`,
 action:
-"Passes $25K-$100K coil & wallet safety checks. Confirm live candles & top traders before entry.",
+"Clean coil with upward volume momentum in $25K-$100K zone. Confirm live candles & top traders.",
 }
 : badge === "WATCH"
 ? {
 level: "MONITOR",
 label: `MONITOR ONLY (${score}/100)`,
 action:
-!clusterSafe || !multiWalletSafe
+!volumeSurging && !volumeBuilding
+? "Clean setup, but volume is still flat — wait for 5m/1h volume & buy flow to pick up."
+: !clusterSafe || !multiWalletSafe
 ? "Hold off — elevated holder cluster or multi-wallet concentration detected."
 : "Wait for stronger 1h/5m buy flow or cleaner $25K-$100K range.",
 }
@@ -628,8 +676,18 @@ bubblemapsUrl: isSolana
 : null,
 mcap,
 liquidityUsd,
+volume: {
+m5: vol5m,
+h1: vol1h,
+h24: vol24h,
+accelRatio: volAccelRatio,
+vol1hVs24hRatio,
+turnover1hPct: volTurnover1h,
+status: volumeStatus,
+isSurging: volumeSurging,
+isBuilding: volumeBuilding,
+},
 priceChange: { m5: chg5m, h1: chg1h, h24: chg24h },
-volume: { m5: vol5m, h1: vol1h, h24: vol24h },
 safety: {
 bundleSafe,
 clusterSafe,
@@ -663,7 +721,8 @@ buyAlert,
 export async function DELETE(req) {
 const { searchParams } = new URL(req.url);
 const mode = normalizeMode(searchParams.get("mode"));
-const addr = normAddrByChain(searchParams.get("address"), true) ||
+const addr =
+normAddrByChain(searchParams.get("address"), true) ||
 normAddrByChain(searchParams.get("address"), false);
 if (!addr) {
 return NextResponse.json(
@@ -768,7 +827,20 @@ c.dexUrl &&
 c.mcap > 0 &&
 c.liquidityUsd > 0
 )
-.sort((a, b) => b.score - a.score);
+.sort((a, b) => {
+const aVol = a.volume?.isSurging ? 2 : a.volume?.isBuilding ? 1 : 0;
+const bVol = b.volume?.isSurging ? 2 : b.volume?.isBuilding ? 1 : 0;
+if (bVol !== aVol) return bVol - aVol;
+return b.score - a.score;
+});
+
+const activeIdealCoils = filtered.filter(
+(c) =>
+c.badge !== "CAUTION" &&
+(c.volume?.isSurging || c.volume?.isBuilding) &&
+c.mcap >= IDEAL_MIN_MCAP_USD &&
+c.mcap <= IDEAL_MAX_MCAP_USD
+);
 
 const freshIdealCoils = filtered.filter(
 (c) =>
@@ -806,6 +878,7 @@ refreshedSaved.push(fresh);
 }
 
 const pool = [
+...activeIdealCoils,
 ...freshIdealCoils,
 ...otherIdealCoils,
 ...refreshedSaved,
