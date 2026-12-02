@@ -34,6 +34,18 @@ h1?: number;
 h24?: number;
 }
 
+interface VolumeMetrics {
+m5?: number;
+h1?: number;
+h24?: number;
+accelRatio?: number;
+vol1hVs24hRatio?: number;
+turnover1hPct?: number;
+status?: string;
+isSurging?: boolean;
+isBuilding?: boolean;
+}
+
 interface ScannerCoin {
 mode?: ScannerMode;
 chainId?: string;
@@ -49,6 +61,7 @@ rugCheckUrl?: string | null;
 bubblemapsUrl?: string | null;
 mcap?: number;
 liquidityUsd?: number;
+volume?: VolumeMetrics;
 priceChange?: PriceChange;
 safety?: SafetyFlags;
 summary?: CoinSummary;
@@ -146,7 +159,7 @@ return (
 Multi-Chain Post-Sniper Coil Finder
 </h1>
 <p className="mt-1 text-sm text-indigo-100">
-Top 3 Coils · $25K–$100K 10x Zone · Bundle & Cluster Screened
+Top 3 Coils · $25K–$100K 10x Zone · Volume Acceleration & Bundle Screened
 {lastUpdated ? ` · Updated ${lastUpdated}` : ""}
 </p>
 </div>
@@ -224,6 +237,9 @@ Click <strong>Refresh Auto Scan</strong> to check again.
 const badge = coin.badge || "WATCH";
 const score = Number(coin.score ?? 0);
 const alertLevel = coin.buyAlert?.level || "MONITOR";
+const volStatus = coin.volume?.status || "FLAT VOL";
+const isVolReady = Boolean(coin.volume?.isSurging);
+const isVolWarm = Boolean(coin.volume?.isBuilding);
 
 return (
 <div
@@ -281,6 +297,26 @@ Liq: <strong>{fmtMoney(coin.liquidityUsd)}</strong>
 Age: {coin.ageLabel}
 </span>
 )}
+</div>
+
+{/* Volume Build Status & 5m/1h/24h Volumes */}
+<div className="mt-2.5 flex flex-wrap items-center gap-1.5 text-[11px]">
+<span
+className={`rounded px-2 py-0.5 font-bold ${
+isVolReady
+? "bg-emerald-500/25 text-emerald-200 border border-emerald-400/40"
+: isVolWarm
+? "bg-cyan-500/20 text-cyan-200 border border-cyan-400/40"
+: "bg-slate-800 text-slate-400 border border-white/10"
+}`}
+>
+{volStatus}
+</span>
+<span className="text-slate-300">
+Vol 5m: <strong>{fmtMoney(coin.volume?.m5)}</strong> · 1h:{" "}
+<strong>{fmtMoney(coin.volume?.h1)}</strong> · 24h:{" "}
+<strong>{fmtMoney(coin.volume?.h24)}</strong>
+</span>
 </div>
 
 {/* Bundle / Cluster / Multi-Wallet Safety Pills */}
